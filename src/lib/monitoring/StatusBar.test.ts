@@ -1,3 +1,4 @@
+import { flushSync } from "svelte";
 import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -106,11 +107,12 @@ describe("StatusBar — the row", () => {
     expect(groupText("load")).toBe("0.15 0.20 0.30");
   });
 
-  it("the toggle switches the view", async () => {
+  it("the settings preference switches the view without a bar toggle", async () => {
     fetchMetrics.mockResolvedValue(linux);
     render(StatusBar, { props: { sessionId: "s3" } });
     await screen.findByTestId("bar-cpu");
-    await userEvent.click(screen.getByTestId("statusbar-toggle"));
+    expect(screen.queryByTestId("statusbar-toggle")).toBeNull();
+    flushSync(() => (settings.statusBarExpanded = true));
     expect(settings.statusBarExpanded).toBe(true);
     expect(screen.getByText("Ubuntu 24.04 LTS")).toBeInTheDocument();
   });

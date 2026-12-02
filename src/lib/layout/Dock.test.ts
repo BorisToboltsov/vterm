@@ -8,6 +8,8 @@ import { resetSettings, settings } from "../settings/settings.svelte";
 import { cancelPanelDrag, dockDrag } from "../stores/dockdrag.svelte";
 import {
   layout,
+  cycleDockDisplay,
+  dockDisplay,
   movePanel,
   resetLayout,
   setDockCollapsed,
@@ -682,5 +684,48 @@ describe("DockDragGhost", () => {
     // transition would make it lag behind the hand.
     expect(ghost).toHaveClass("vt-dock-settle");
     expect(ghost.dataset.settling).toBe("true");
+  });
+});
+
+describe("Dock — the three display modes", () => {
+  it.each(["left", "right", "bottom"] as const)("keeps %s panels mounted and off-screen through both reduced modes", (side) => {
+    setDockCollapsed(side, false);
+    const id = layout.docks[side].active!;
+    render(Dock, { props: { side, sessionId: "s1", connection: "connected", panel } });
+    flushSync();
+    const content = pane(id);
+    const originalMounts = [...mounts];
+    expect(visibleOf[id]()).toBe(true);
+    cycleDockDisplay();
+    flushSync();
+    expect(dockDisplay.mode).toBe("collapsed");
+    const dock = screen.getByTestId(`dock-${side}`);
+    expect(dock).not.toHaveClass("hidden");
+    expect(side === "bottom" ? screen.getByTestId("dock-strip-bottom") : screen.getByTestId(`dock-expand-${side}`)).toBeInTheDocument();
+    expect(visibleOf[id]()).toBe(false);
+    expect(pane(id)).toBe(content);
+    cycleDockDisplay();
+    flushSync();
+    expect(dock).toHaveClass("hidden");
+    expect(visibleOf[id]()).toBe(false);
+    expect(pane(id)).toBe(content);
+    cycleDockDisplay();
+    flushSync();
+    expect(dock).not.toHaveClass("hidden");
+    expect(visibleOf[id]()).toBe(true);
+    expect(pane(id)).toBe(content);
+    expect(mounts).toEqual(originalMounts);
+    expect(unmounts).toEqual([]);
+  });
+
+  it("opening a rail tab restores the layout and opens the requested tab", async () => {
+    setDockCollapsed("right", false);
+    render(Dock, { props: { side: "right", sessionId: "s1", connection: "connected", panel } });
+    cycleDockDisplay();
+    flushSync();
+    await fireEvent.click(screen.getByTestId("dock-vtab-git"));
+    expect(dockDisplay.mode).toBe("normal");
+    expect(layout.docks.right.active).toBe("git");
+    expect(visibleOf.git()).toBe(true);
   });
 });

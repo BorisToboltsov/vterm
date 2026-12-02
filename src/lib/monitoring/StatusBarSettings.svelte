@@ -53,8 +53,8 @@
     {t("settings.showStatusBar")}
   </label>
   <label class="mt-2 flex items-center gap-2 text-xs text-muted">
-    <input type="checkbox" bind:checked={settings.statusBarExpanded} />
-    {t("settings.expandedByDefault")}
+    <input type="checkbox" checked={!settings.statusBarExpanded} onchange={(e) => (settings.statusBarExpanded = !e.currentTarget.checked)} />
+    {t("settings.compactStatusBar")}
   </label>
   <label class="mt-2 block text-xs text-muted">
     {t("settings.pollInterval")}

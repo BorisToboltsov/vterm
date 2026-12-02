@@ -30,7 +30,7 @@ import {
   type PanelId,
 } from "../layout/docklayout";
 import { MOTION_FAST, motion } from "../ui/motion";
-import { layout, movePanel } from "./layout.svelte";
+import { displayedDocks, layout, movePanel } from "./layout.svelte";
 
 export const dockDrag = $state<{
   /** The panel being dragged; null while nothing is (a press is not a drag yet). */
@@ -190,7 +190,7 @@ function onUp(): void {
   // drop opens a collapsed dock or lands on a window edge — the layout under the
   // copy is about to change), and under reduced motion.
   const duration = motion(MOTION_FAST).duration;
-  const lands = !over || !layout.docks[over.side].collapsed;
+  const lands = !over || !displayedDocks()[over.side].collapsed;
   const slot = lands ? placeholderBox() : null;
   if (over) movePanel(panel, over.side, over.index);
   if (!slot || duration === 0) {

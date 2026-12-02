@@ -499,6 +499,9 @@ export const en = {
   "dock.offlineHint": "The session was lost or never connected. Reconnect in the terminal area.",
   "dock.localEndedTitle": "The shell has exited",
   "dock.localEndedHint": "Restart it in the terminal area.",
+  "dock.collapseAll": "Collapse all panels",
+  "dock.hideRails": "Hide panel rails",
+  "dock.restoreLayout": "Restore panel layout",
   "dock.expand": "Expand panel",
   "dock.collapse": "Collapse panel",
   "dock.moveLeft": "Move to the left panel",
@@ -2625,8 +2628,7 @@ export const en = {
 
   "settings.sectionStatusBar": "Status bar",
   "settings.showStatusBar": "Show bottom status bar",
-  "settings.expandedByDefault":
-    "Expanded view (names, byte totals, CPU graph) by default",
+  "settings.compactStatusBar": "Compact status bar",
   "settings.pollInterval": "Metrics poll interval (s)",
   "settings.shownMetrics": "Shown metrics",
 
@@ -3034,10 +3036,6 @@ export const en = {
   // ── Status bar ──
   "bar.metricsUnavailable": "Metrics unavailable",
   "bar.loadingMetrics": "Loading metrics…",
-  "bar.compactView": "Compact view",
-  "bar.expandedView": "Expanded view",
-  "bar.compactAria": "Compact status bar",
-  "bar.expandedAria": "Expanded status bar",
   "bar.transfers": "SFTP transfers — click to open the panel",
   "bar.file": "file",
   "bar.files": "files",

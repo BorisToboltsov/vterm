@@ -52,7 +52,7 @@ export function bare(src: string): string {
 /** What rebuilds the status bar on a tab switch — in the page's source. */
 export function keyedViolations(page: string): string[] {
   const p = bare(page);
-  const at = p.indexOf("<StatusBar");
+  const at = p.indexOf(p.includes("<WorkspaceFooter") ? "<WorkspaceFooter" : "<StatusBar");
   if (at < 0) return ["the page draws no status bar"];
   const before = p.slice(0, at);
   const opened = before.lastIndexOf("{#key");
@@ -100,8 +100,9 @@ describe("status bar guard", () => {
   it("the bar is not rebuilt on a tab switch", () => {
     const page = read("routes", "+page.svelte");
     expect(keyedViolations(page)).toEqual([]);
+    expect(keyedViolations(read("lib", "layout", "WorkspaceFooter.svelte"))).toEqual([]);
     // The check catches its own violation: the bar keyed by the tab, as it was.
-    const keyed = page.replace(/(\s*)<StatusBar\b([^>]*)\/>/, "$1{#key tabsState.activeId}<StatusBar$2/>{/key}");
+    const keyed = page.replace(/(\s*)<WorkspaceFooter\b([^>]*)\/>/, "$1{#key tabsState.activeId}<WorkspaceFooter$2/>{/key}");
     expect(keyed).not.toBe(page);
     expect(keyedViolations(keyed)).toEqual(["the status bar is rebuilt on every tab switch"]);
   });
