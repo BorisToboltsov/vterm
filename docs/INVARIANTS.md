@@ -1109,7 +1109,8 @@ PostgreSQL и MySQL/MariaDB — [ADR 0080](adr/0080-databases.md), обзор и
   форма, не текст. Гейты `aicomplete.guard`, `autocomplete.test`, `aicomplete.test`.
 - **Темп ИИ-подсказок:** история показывается сразу, автоматический ИИ-запрос ждёт 350 мс после
   последней клавиши и не повторяется для той же строки; `Ctrl+Shift+Space` запрашивает сразу и
-  показывает причину, если подсказки нет. Гейты `aicomplete.guard`, `autocomplete.test`.
+  показывает причину, если подсказки нет. Модификаторы сочетания не скрывают подсказку; запрос
+  доступен и кликом. Гейты `aicomplete.guard`, `autocomplete.test`.
 - **Quick Ask — тот же чат, другой surface** ([AiQuickAsk.svelte](../src/lib/ai/AiQuickAsk.svelte)):
   overlay над терминалом рисует тот же `SessionChat`, отправляет через тот же `startChat` и consent;
   настройка `askTarget` выбирает overlay или док, в фокус-режиме (доки скрыты) — всегда overlay.

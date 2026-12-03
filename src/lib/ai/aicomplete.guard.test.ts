@@ -43,6 +43,19 @@ describe("inline AI completion guard", () => {
     expect(src.includes("completionPending || ghost || completionNotice")).toBe(true);
   });
 
+  it("captures the shortcut before xterm and leaves modifier keydowns alone", () => {
+    const src = read("lib/terminal/Terminal.svelte");
+    const script = src.slice(0, src.lastIndexOf("</script>"));
+    const capture = 'container.addEventListener("keydown", onCompletionShortcut, { capture: true })';
+    expect(script.includes(capture)).toBe(true);
+    expect(script.includes('container?.removeEventListener("keydown", onCompletionShortcut, { capture: true })')).toBe(true);
+    expect(script.includes("if (isModifierOnlyKey(e)) return true;")).toBe(true);
+    expect(script.replace(capture, "").includes(capture)).toBe(false);
+    const markup = src.slice(src.lastIndexOf("</script>"));
+    expect(markup.includes("onclick={requestAiGhost}")).toBe(true);
+    expect(markup.replace("onclick={requestAiGhost}", "").includes("onclick={requestAiGhost}")).toBe(false);
+  });
+
   it("the quick-ask overlay is a view of the same chat, not a second send path", () => {
     const src = read("lib/ai/AiQuickAsk.svelte");
     expect(src).toMatch(/buildContext\(/);

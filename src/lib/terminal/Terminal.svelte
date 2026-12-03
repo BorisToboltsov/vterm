@@ -43,6 +43,7 @@
     completionEligible,
     historySuggestion,
     isAcceptSuggestionKey,
+    isModifierOnlyKey,
     isRequestAiKey,
     normalizeCompletion,
     remainingAiDelay,
@@ -662,6 +663,14 @@
     void startAiCompletion(state.typed);
   }
 
+  /** Handle the chord before xterm processes the Space key. */
+  function onCompletionShortcut(e: KeyboardEvent) {
+    if (!isRequestAiKey(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) requestAiGhost();
+  }
+
   async function startAiCompletion(line: string) {
     completionHandle?.cancel();
     completionError = null;
@@ -1227,6 +1236,7 @@
       search.count = e.resultCount;
     });
     term.open(container);
+    container.addEventListener("keydown", onCompletionShortcut, { capture: true });
     if (!replaying) fit.fit();
     onresize?.(term.cols, term.rows);
 
@@ -1339,6 +1349,7 @@
       // it and goes on to the shell — Enter included, so a suggestion is never
       // run by reflex.
       if (ghost) {
+        if (isModifierOnlyKey(e)) return true;
         if (isAcceptSuggestionKey(e)) {
           e.preventDefault();
           acceptGhost();
@@ -1705,6 +1716,7 @@
   onDestroy(() => {
     observer?.disconnect();
     container?.removeEventListener("wheel", onZoomWheel, { capture: true });
+    container?.removeEventListener("keydown", onCompletionShortcut, { capture: true });
     unlisten.forEach((u) => u());
     completionHandle?.cancel();
     if (completionTimer) clearTimeout(completionTimer);
@@ -1768,7 +1780,13 @@
         <span><span class="text-accent">→</span> {t("ai.inline.hintAccept")}</span>
         <span><span class="text-accent">Esc</span> {t("ai.inline.hintDismiss")}</span>
         {#if ghost.source === "history"}
-          <span><span class="text-accent">Ctrl+Shift+Space</span> {t("ai.inline.hintAi")}</span>
+          <button
+            type="button"
+            class="pointer-events-auto rounded px-1 hover:bg-edge hover:text-text"
+            aria-label={t("ai.inline.askNow")}
+            onmousedown={(e) => e.preventDefault()}
+            onclick={requestAiGhost}
+          ><span class="text-accent">Ctrl+Shift+Space</span> {t("ai.inline.hintAi")}</button>
         {/if}
         <span class="ml-auto">
           {ghost.source === "history" ? t("ai.inline.sourceHistory") : t("ai.inline.sourceAi")}

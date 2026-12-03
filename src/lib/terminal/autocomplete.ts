@@ -136,3 +136,9 @@ export function isRequestAiKey(e: {
     (e.code === "Space" || e.key === " " || e.key === "Spacebar")
   );
 }
+
+/** Pressing a modifier to build a shortcut must not dismiss a visible ghost. */
+export function isModifierOnlyKey(e: { key: string }): boolean {
+  return e.key === "Control" || e.key === "Shift" || e.key === "Alt" ||
+    e.key === "Meta" || e.key === "AltGraph";
+}

@@ -1555,6 +1555,7 @@ export const en = {
   "ai.inline.hintAccept": "accept",
   "ai.inline.hintDismiss": "dismiss",
   "ai.inline.hintAi": "AI",
+  "ai.inline.askNow": "Request AI completion",
   "ai.inline.sourceHistory": "history",
   "ai.inline.sourceAi": "AI",
   "ai.inline.thinking": "AI is thinking…",

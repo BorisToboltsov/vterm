@@ -1545,6 +1545,7 @@ export const ru: Record<MessageKey, string> = {
   "ai.inline.hintAccept": "принять",
   "ai.inline.hintDismiss": "скрыть",
   "ai.inline.hintAi": "ИИ",
+  "ai.inline.askNow": "Запросить дополнение у ИИ",
   "ai.inline.sourceHistory": "история",
   "ai.inline.sourceAi": "ИИ",
   "ai.inline.thinking": "ИИ думает…",

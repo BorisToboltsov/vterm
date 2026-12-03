@@ -3,6 +3,7 @@ import {
   completionEligible,
   historySuggestion,
   isAcceptSuggestionKey,
+  isModifierOnlyKey,
   isRequestAiKey,
   normalizeCompletion,
   remainingAiDelay,
@@ -146,5 +147,20 @@ describe("isRequestAiKey", () => {
       false,
     );
     expect(isRequestAiKey(key("KeyA", { ctrlKey: true, shiftKey: true }, "A"))).toBe(false);
+  });
+});
+
+describe("AI shortcut key sequence", () => {
+  const event = (key: string, extra: Partial<KeyboardEventInit> = {}) =>
+    new KeyboardEvent("keydown", { key, bubbles: true, ...extra });
+
+  it("keeps a visible suggestion while Ctrl and Shift are pressed before Space", () => {
+    expect(isModifierOnlyKey(event("Control", { ctrlKey: true }))).toBe(true);
+    expect(isModifierOnlyKey(event("Shift", { ctrlKey: true, shiftKey: true }))).toBe(true);
+    expect(isRequestAiKey(event(" ", { code: "Space", ctrlKey: true, shiftKey: true }))).toBe(true);
+  });
+
+  it("still dismisses on an ordinary key", () => {
+    expect(isModifierOnlyKey(event("x"))).toBe(false);
   });
 });
