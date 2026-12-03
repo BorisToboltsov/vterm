@@ -67,6 +67,7 @@
   import { moveConfirmKeys, nameOf, serversInSubtree, type MoveRequest } from "#lib/servers/tree.ts";
   import {
     isPanelHidden,
+    displayedDocks,
     layout,
     movePanel,
     resetPanelLayout,
@@ -228,7 +229,7 @@
   import HelpPanel from "#lib/app/HelpPanel.svelte";
   import ThemeOverlay from "#lib/appearance/ThemeOverlay.svelte";
   import IdleOverlay from "#lib/screensaver/IdleOverlay.svelte";
-  import StatusBar from "#lib/monitoring/StatusBar.svelte";
+  import WorkspaceFooter from "#lib/layout/WorkspaceFooter.svelte";
   import MonitoringOverlay from "#lib/monitoring/MonitoringOverlay.svelte";
   import TopBar from "#lib/topbar/TopBar.svelte";
   import {
@@ -582,8 +583,9 @@
   // The session the docks' session panels work on — the tab in focus. Null with
   // no tab open: the docks then offer only the server tree.
   const dockSessionId = $derived(activeTab ? activeTab.sessionId : null);
+  const displayedLayout = $derived(displayedDocks());
   const panelShown = (panel: PanelId): boolean =>
-    isPanelShown(layout.docks, panel, dockSessionId !== null, settings.hiddenPanels);
+    isPanelShown(displayedLayout, panel, dockSessionId !== null, settings.hiddenPanels);
   /** Palette toggle: bring a panel on screen, or collapse the dock showing it. */
   function togglePanel(panel: PanelId) {
     if (panelShown(panel)) setDockCollapsed(dockOf(layout.docks, panel), true);
@@ -1607,7 +1609,7 @@
         run: askNewProject } satisfies CommandItem,
     ]),
     { id: "act:toggle-bottom",
-      title: layout.docks.bottom.collapsed ? t("palette.showBottomPanel") : t("palette.hideBottomPanel"),
+      title: displayedLayout.bottom.collapsed ? t("palette.showBottomPanel") : t("palette.hideBottomPanel"),
       icon: "layoutGrid", group: t("palette.groupActions"),
       keywords: "bottom panel dock toggle docker k8s нижняя панель док",
       run: () => toggleDock("bottom") },
@@ -2814,7 +2816,7 @@
   $effect(() => {
     const id = tabsState.activeId;
     if (!id) return;
-    const gitShown = isPanelShown(layout.docks, "git", true, settings.hiddenPanels);
+    const gitShown = isPanelShown(displayedLayout, "git", true, settings.hiddenPanels);
     // SSH has no local pid to inspect.
     if (!pollsLocalCwd(findTab(id)?.kind, !!pathSync.following[id], gitShown)) return;
     let stopped = false;
@@ -4282,11 +4284,9 @@
     panel={dockPanel}
   />
 
-  {#if settings.showStatusBar && tabsState.activeId && monitorConnected}
-    <!-- Not keyed by the tab: the bar reads each session's feed, which outlives
-         a switch, so it shows the last reading at once instead of "loading". -->
-    <StatusBar sessionId={tabsState.activeId} onopen={openMonitoring} />
-  {/if}
+  <!-- Always reachable, including without a session or metrics. The optional
+       status bar inside is not keyed by the active tab. -->
+  <WorkspaceFooter sessionId={monitorConnected ? tabsState.activeId : null} onopen={openMonitoring} />
 </div>
 
 {#if tabsState.activeId}

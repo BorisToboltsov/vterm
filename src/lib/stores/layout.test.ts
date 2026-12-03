@@ -6,6 +6,9 @@ import { resetSettings, settings } from "../settings/settings.svelte";
 import { columnWidth, setColumnWidth } from "./colwidths.svelte";
 import {
   activatePanel,
+  cycleDockDisplay,
+  dockDisplay,
+  displayedDocks,
   isPanelHidden,
   layout,
   movePanel,
@@ -146,5 +149,76 @@ describe("resetPanelLayout", () => {
     expect(columnWidth("docker.image")).toBe(LIST_COLUMNS["docker.image"]);
     // Which panels are shown is a setting, not a layout.
     expect(settings.hiddenPanels).toEqual(["k8s"]);
+  });
+});
+
+describe("temporary dock display", () => {
+  it("cycles without changing or persisting over a mixed, custom arrangement", () => {
+    movePanel("git", "left");
+    setDockSize("left", 310);
+    setDockSize("right", 420);
+    setDockSize("bottom", 270);
+    setDockCollapsed("right", false);
+    setDockCollapsed("bottom", true);
+    setPanelHidden("ai", true);
+    flushSync();
+    const original = JSON.stringify(layout.docks);
+    const saved = stored();
+    const value = layout.docks;
+    for (const mode of ["collapsed", "hidden"] as const) {
+      cycleDockDisplay();
+      flushSync();
+      expect(dockDisplay.mode).toBe(mode);
+      for (const side of ["left", "right", "bottom"] as const) {
+        expect(displayedDocks()[side].collapsed).toBe(true);
+        expect(displayedDocks()[side].active).toBe(layout.docks[side].active);
+        expect(displayedDocks()[side].size).toBe(layout.docks[side].size);
+      }
+      expect(JSON.stringify(layout.docks)).toBe(original);
+      expect(stored()).toEqual(saved);
+    }
+    cycleDockDisplay();
+    flushSync();
+    expect(dockDisplay.mode).toBe("normal");
+    expect(displayedDocks()).toBe(value);
+    expect(JSON.stringify(layout.docks)).toBe(original);
+    expect(stored()).toEqual(saved);
+    expect(settings.hiddenPanels).toEqual(["ai"]);
+  });
+
+  it("explicitly revealing a panel exits the mode even if it was already open in the saved layout", () => {
+    setDockCollapsed("right", false);
+    cycleDockDisplay();
+    cycleDockDisplay();
+    revealPanel("files");
+    expect(dockDisplay.mode).toBe("normal");
+    expect(displayedDocks().right.collapsed).toBe(false);
+  });
+
+  it("a reveal of a panel hidden in settings does not exit the mode", () => {
+    setPanelHidden("ai", true);
+    cycleDockDisplay();
+    revealPanel("ai");
+    expect(dockDisplay.mode).toBe("collapsed");
+  });
+
+  it("a dock toggle uses what is on screen rather than the saved collapse flag", () => {
+    setDockCollapsed("bottom", false);
+    cycleDockDisplay();
+    toggleDock("bottom");
+    expect(dockDisplay.mode).toBe("normal");
+    expect(layout.docks.bottom.collapsed).toBe(false);
+  });
+
+  it("moving a panel and resetting the layout leave the temporary mode", () => {
+    cycleDockDisplay();
+    movePanel("docker", "right");
+    expect(dockDisplay.mode).toBe("normal");
+    expect(layout.docks.right.active).toBe("docker");
+    cycleDockDisplay();
+    cycleDockDisplay();
+    resetPanelLayout();
+    expect(dockDisplay.mode).toBe("normal");
+    expect(displayedDocks()).toEqual(defaultDocks());
   });
 });

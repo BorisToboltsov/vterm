@@ -16,6 +16,9 @@ import { swallowed } from "../api/diag";
 import {
   clampSize,
   defaultDocks,
+  displayedDocks as displayedDocksIn,
+  nextDockDisplay,
+  type DockDisplayMode,
   loadDocks,
   movePanel as movePanelIn,
   persistedLayout,
@@ -41,9 +44,21 @@ function load(): Docks {
 }
 
 export const layout = $state<{ docks: Docks }>({ docks: load() });
+export const dockDisplay = $state<{ mode: DockDisplayMode }>({ mode: "normal" });
+
+/** The docks as drawn now, shared by chrome, palette and visibility-dependent work. */
+export function displayedDocks(): Docks {
+  return displayedDocksIn(layout.docks, dockDisplay.mode);
+}
+
+/** Cycle without writing the user's layout: the third click reveals it unchanged. */
+export function cycleDockDisplay(): void {
+  dockDisplay.mode = nextDockDisplay(dockDisplay.mode);
+}
 
 /** Back to the layout of a fresh install ("Reset layout", and tests). */
 export function resetLayout(): void {
+  dockDisplay.mode = "normal";
   layout.docks = defaultDocks();
 }
 
@@ -60,6 +75,7 @@ export function resetPanelLayout(): void {
 
 /** Move a tool panel to another dock (or reorder it); `index` omitted = last. */
 export function movePanel(panel: PanelId, to: DockSide, index?: number | null): void {
+  dockDisplay.mode = "normal";
   const next = movePanelIn(layout.docks, panel, to, index);
   if (next !== layout.docks) layout.docks = next;
 }
@@ -70,6 +86,7 @@ export function movePanel(panel: PanelId, to: DockSide, index?: number | null): 
  */
 export function revealPanel(panel: PanelId): void {
   if (isPanelHidden(panel)) return;
+  dockDisplay.mode = "normal";
   const next = revealPanelIn(layout.docks, panel);
   if (next !== layout.docks) layout.docks = next;
 }
@@ -97,15 +114,19 @@ export function activatePanel(side: DockSide, panel: PanelId): void {
 }
 
 export function setDockCollapsed(side: DockSide, collapsed: boolean): void {
+  // An explicit dock action leaves the temporary mode, then applies to the
+  // original arrangement. A palette reveal and a click on a rail agree.
+  dockDisplay.mode = "normal";
   layout.docks[side].collapsed = collapsed;
 }
 
 export function toggleDock(side: DockSide): void {
-  layout.docks[side].collapsed = !layout.docks[side].collapsed;
+  setDockCollapsed(side, !displayedDocks()[side].collapsed);
 }
 
 /** Resize a dock; the size is clamped to that dock's limits. */
 export function setDockSize(side: DockSide, px: number): void {
+  dockDisplay.mode = "normal";
   layout.docks[side].size = clampSize(side, px);
 }
 

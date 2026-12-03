@@ -497,6 +497,9 @@ export const ru: Record<MessageKey, string> = {
   "dock.offlineHint": "Соединение разорвано или не было установлено. Переподключитесь в окне терминала.",
   "dock.localEndedTitle": "Оболочка завершилась",
   "dock.localEndedHint": "Перезапустите её в окне терминала.",
+  "dock.collapseAll": "Свернуть все панели",
+  "dock.hideRails": "Скрыть полосы панелей",
+  "dock.restoreLayout": "Восстановить панели",
   "dock.expand": "Развернуть панель",
   "dock.collapse": "Свернуть панель",
   "dock.moveLeft": "Переместить в левую панель",
@@ -2614,8 +2617,7 @@ export const ru: Record<MessageKey, string> = {
 
   "settings.sectionStatusBar": "Статус-бар",
   "settings.showStatusBar": "Показывать нижний статус-бар",
-  "settings.expandedByDefault":
-    "Расширенный вид (имена, объёмы в байтах, график CPU) по умолчанию",
+  "settings.compactStatusBar": "Компактный вид статус-бара",
   "settings.pollInterval": "Интервал опроса метрик (с)",
   "settings.shownMetrics": "Отображаемые метрики",
 
@@ -3019,10 +3021,6 @@ export const ru: Record<MessageKey, string> = {
   // ── Status bar ──
   "bar.metricsUnavailable": "Метрики недоступны",
   "bar.loadingMetrics": "Загрузка метрик…",
-  "bar.compactView": "Компактный вид",
-  "bar.expandedView": "Расширенный вид",
-  "bar.compactAria": "Компактный статус-бар",
-  "bar.expandedAria": "Расширенный статус-бар",
   "bar.transfers": "SFTP-передачи — нажмите, чтобы открыть панель",
   "bar.file": "файл",
   "bar.files": "файлов",

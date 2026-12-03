@@ -9,7 +9,7 @@
   // in, a threshold colour changes over 300 ms, and nothing flashes.
   //
   // What is short of room leaves for «⋯» by pixels (fitBar) instead of going out
-  // of view; the problems chip, the transfers and the toggle are pinned outside
+  // of view; the problems chip and the transfers are pinned outside
   // the row. A group opens its section of the monitoring page; hovering one with a
   // history raises its tile — the overview's tile, over the bar.
   import { untrack } from "svelte";
@@ -429,7 +429,7 @@
 <div
   bind:this={root}
   bind:clientWidth={rootW}
-  class="relative flex items-stretch border-t border-edge bg-panel-alt text-xs text-muted"
+  class="relative flex min-w-0 flex-1 items-stretch text-xs text-muted"
   data-testid="statusbar"
 >
   <div class="flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap py-1 pl-2 pr-2">
@@ -567,23 +567,6 @@
         {/if}
       {/if}
     </div>
-  {/if}
-
-  <!-- Compact/expanded toggle — outside the row, so nothing shows through behind
-       it. Fixed 36px (w-9) matches the collapsed right dock's rail so their left
-       borders line up into one continuous vertical divider. -->
-  {#if m}
-    <button
-      type="button"
-      data-testid="statusbar-toggle"
-      class="flex w-9 shrink-0 items-center justify-center self-stretch border-l border-edge text-muted hover:text-text"
-      use:tooltip={expanded ? t("bar.compactView") : t("bar.expandedView")}
-      aria-label={expanded ? t("bar.compactAria") : t("bar.expandedAria")}
-      aria-pressed={expanded}
-      onclick={() => (settings.statusBarExpanded = !settings.statusBarExpanded)}
-    >
-      <Icon name={expanded ? "chevronLeft" : "chevronRight"} size={14} />
-    </button>
   {/if}
 
   <!-- The tile of the group under the pointer: the overview's tile, over the bar. -->

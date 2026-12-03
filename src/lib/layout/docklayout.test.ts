@@ -9,6 +9,8 @@ import {
   clamp,
   clampSize,
   defaultDocks,
+  displayedDocks,
+  nextDockDisplay,
   DOCK_BOUNDS,
   DOCK_SIDES,
   dockOf,
@@ -587,5 +589,27 @@ describe("previewPanels", () => {
     expect(d).toEqual(defaultDocks());
     // A preview must not open the collapsed dock it passes over.
     expect(d.right.collapsed).toBe(true);
+  });
+});
+
+describe("dock display projection", () => {
+  it("cycles in the agreed order", () => {
+    expect(nextDockDisplay("normal")).toBe("collapsed");
+    expect(nextDockDisplay("collapsed")).toBe("hidden");
+    expect(nextDockDisplay("hidden")).toBe("normal");
+  });
+
+  it("keeps panel visibility and saved layout separate", () => {
+    const docks = defaultDocks();
+    const saved = structuredClone(docks);
+    expect(displayedDocks(docks, "normal")).toBe(docks);
+    for (const mode of ["collapsed", "hidden"] as const) {
+      const shown = displayedDocks(docks, mode);
+      expect(isPanelShown(shown, "servers", true)).toBe(false);
+      for (const side of DOCK_SIDES) {
+        expect(shown[side]).toEqual({ ...docks[side], collapsed: true });
+      }
+    }
+    expect(docks).toEqual(saved);
   });
 });

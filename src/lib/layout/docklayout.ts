@@ -46,6 +46,23 @@ export interface DockState {
 
 export type Docks = Record<DockSide, DockState>;
 
+/** A temporary window-local presentation, never part of the persisted layout. */
+export type DockDisplayMode = "normal" | "collapsed" | "hidden";
+
+export function nextDockDisplay(mode: DockDisplayMode): DockDisplayMode {
+  return mode === "normal" ? "collapsed" : mode === "collapsed" ? "hidden" : "normal";
+}
+
+/** Preserve the user's arrangement; both reduced modes make every panel off-screen. */
+export function displayedDocks(docks: Docks, mode: DockDisplayMode): Docks {
+  if (mode === "normal") return docks;
+  return {
+    left: { ...docks.left, collapsed: true },
+    right: { ...docks.right, collapsed: true },
+    bottom: { ...docks.bottom, collapsed: true },
+  };
+}
+
 /** Schema version of the persisted layout (`vterm.layout`). */
 export const LAYOUT_VERSION = 2;
 

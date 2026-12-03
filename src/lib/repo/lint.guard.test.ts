@@ -8,7 +8,7 @@
 // exemption failed the gates.
 
 import { ESLint, type Linter } from "eslint";
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it } from "vitest";
 
 const eslint = new ESLint({ cwd: process.cwd() });
 
@@ -399,6 +399,7 @@ const CASES: Record<string, { bad: [string, string][]; good: [string, string][] 
 describe("vterm lint rules", () => {
   it("every rule of the plugin is switched on and has its cases here", async () => {
     const config = await eslint.calculateConfigForFile("src/lib/ui/zz_probe.ts");
+    assert(config, "ESLint must resolve a config for source TypeScript files");
     const plugin = (config.plugins as Record<string, { rules: Record<string, unknown> }>).vterm;
     expect(Object.keys(plugin.rules).sort()).toEqual(Object.keys(CASES).sort());
   });

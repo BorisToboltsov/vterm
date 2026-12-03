@@ -38,6 +38,8 @@
   import {
     activatePanel,
     layout,
+    displayedDocks,
+    dockDisplay,
     movePanel,
     setDockCollapsed,
     setDockSize,
@@ -115,7 +117,8 @@
   };
 
   const vertical = $derived(side !== "bottom");
-  const dock = $derived(layout.docks[side]);
+  const docks = $derived(displayedDocks());
+  const dock = $derived(docks[side]);
   const hasSession = $derived(sessionId !== null);
   // Panels the user hid in settings are not offered — like session panels with
   // no session, they keep their place in the dock and simply are not drawn.
@@ -128,8 +131,8 @@
   // status bar (see `strip`).
   const rightRail = $derived(
     side === "bottom" &&
-      layout.docks.right.collapsed &&
-      availablePanels(layout.docks.right, hasSession, hidden).length > 0,
+      docks.right.collapsed &&
+      availablePanels(docks.right, hasSession, hidden).length > 0,
   );
 
   let innerHeight = $state(0);
@@ -137,7 +140,7 @@
   // How each side dock stands in the row — read the same way by both, so they
   // agree on how much each gives back when the window is too narrow.
   const sideState = (s: "left" | "right"): SideDockState => {
-    const d = layout.docks[s];
+    const d = docks[s];
     if (availablePanels(d, hasSession, hidden).length === 0) return null;
     return d.collapsed ? "rail" : d.size;
   };
@@ -415,6 +418,7 @@
 {#if tabs.length > 0}
   <div
     data-testid={`dock-${side}`}
+    class:hidden={dockDisplay.mode === "hidden"}
     class="relative shrink-0 {vertical ? 'h-full' : 'w-full'} {resizing
       ? ''
       : vertical
@@ -511,7 +515,7 @@
       ></div>
     {/if}
   </div>
-{:else if dragging}
+{:else if dragging && dockDisplay.mode !== "hidden"}
   <!-- A dock with nothing to show is not drawn at all, so while a tab is being
        dragged its edge of the window offers itself as a drop zone. An overlay,
        not a strip in the layout: a strip would resize the terminal mid-drag. -->

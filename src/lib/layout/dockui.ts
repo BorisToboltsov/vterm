@@ -5,7 +5,7 @@
 
 import type { IconName } from "../ui/icons";
 import type { MenuItem } from "../ui/ctxmenu";
-import { canHidePanel, DOCK_SIDES, type DockSide, type PanelId } from "./docklayout";
+import { canHidePanel, DOCK_SIDES, type DockSide, type PanelId, type DockDisplayMode } from "./docklayout";
 import { t, type MessageKey } from "../i18n";
 
 /** The tab label of a tool panel. Reactive: reads the language through `t()`. */
@@ -76,4 +76,13 @@ export function tabMenuItems(
     { kind: "separator" },
     { icon: "eyeOff", label: t("dock.hide"), onSelect: on.onHide },
   ];
+}
+
+/** The footer names the next action, not the current presentation. */
+export function dockDisplayAction(mode: DockDisplayMode): { label: MessageKey; icon: IconName } {
+  switch (mode) {
+    case "normal": return { label: "dock.collapseAll", icon: "panelsCollapsed" };
+    case "collapsed": return { label: "dock.hideRails", icon: "panelsHidden" };
+    case "hidden": return { label: "dock.restoreLayout", icon: "panelsExpanded" };
+  }
 }
