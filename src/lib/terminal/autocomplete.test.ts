@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   completionEligible,
+  completionOutcome,
   historySuggestion,
   isAcceptSuggestionKey,
   isModifierOnlyKey,
@@ -77,6 +78,19 @@ describe("normalizeCompletion", () => {
 
   it("refuses a reply that is only the typed line", () => {
     expect(normalizeCompletion("git st", "git st")).toBeNull();
+  });
+});
+
+describe("completionOutcome", () => {
+  it("distinguishes request failure, an empty reply and an invalid reply", () => {
+    expect(completionOutcome(null, "git st")).toEqual({ kind: "failed" });
+    expect(completionOutcome("", "git st")).toEqual({ kind: "noSuggestion" });
+    expect(completionOutcome("git st", "git st")).toEqual({ kind: "noSuggestion" });
+    expect(completionOutcome("status\n--short", "git st")).toEqual({ kind: "invalid" });
+  });
+
+  it("returns a usable suffix", () => {
+    expect(completionOutcome("git status", "git st")).toEqual({ kind: "suggestion", suffix: "atus" });
   });
 });
 

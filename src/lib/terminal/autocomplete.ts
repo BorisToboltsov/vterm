@@ -78,6 +78,16 @@ export function normalizeCompletion(raw: string, line: string, maxLen = 200): st
   return s;
 }
 
+/** Classify a finished request so automatic and explicit requests report the same outcome. */
+export function completionOutcome(raw: string | null, line: string):
+  | { kind: "suggestion"; suffix: string }
+  | { kind: "failed" | "noSuggestion" | "invalid" } {
+  if (raw === null) return { kind: "failed" };
+  if (!raw.trim() || raw.trim() === line) return { kind: "noSuggestion" };
+  const suffix = normalizeCompletion(raw, line);
+  return suffix ? { kind: "suggestion", suffix } : { kind: "invalid" };
+}
+
 /**
  * Fit a suggestion into the cells left after the cursor. A terminal cell is one
  * column; wide glyphs (CJK, emoji) occupy two, so this is a character-count

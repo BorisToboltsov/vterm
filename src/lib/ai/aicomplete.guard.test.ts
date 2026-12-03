@@ -43,6 +43,20 @@ describe("inline AI completion guard", () => {
     expect(src.includes("completionPending || ghost || completionNotice")).toBe(true);
   });
 
+  it("also reports empty automatic responses and suggestions that cannot be displayed", () => {
+    const src = read("lib/terminal/Terminal.svelte");
+    const script = src.slice(0, src.lastIndexOf("</script>"));
+    const start = script.indexOf("const outcome = completionOutcome(raw, line)");
+    expect(start).toBeGreaterThan(-1);
+    const result = script.slice(start, script.indexOf("const suffix = outcome.suffix", start));
+    expect(result.includes("completionNotice = t(")).toBe(true);
+    expect(result.includes("if (preferAi)")).toBe(false);
+    expect(script.includes('if (!showGhost({ text: suffix, source: "ai" }))')).toBe(true);
+    expect(script.includes('completionNotice = t("ai.inline.lineChanged")')).toBe(true);
+    const refresh = script.slice(script.indexOf("async function refreshGhost()"), script.indexOf("function rejectAiRequest("));
+    expect(refresh.indexOf("if (completionNotice) return;")).toBeLessThan(refresh.indexOf("const state = promptLineState()"));
+  });
+
   it("captures the shortcut before xterm and leaves modifier keydowns alone", () => {
     const src = read("lib/terminal/Terminal.svelte");
     const script = src.slice(0, src.lastIndexOf("</script>"));

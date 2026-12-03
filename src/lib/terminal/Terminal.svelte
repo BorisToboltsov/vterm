@@ -41,11 +41,11 @@
   import { recentUniqueCommands, mergeCommands, createCommandCapture } from "./history";
   import {
     completionEligible,
+    completionOutcome,
     historySuggestion,
     isAcceptSuggestionKey,
     isModifierOnlyKey,
     isRequestAiKey,
-    normalizeCompletion,
     remainingAiDelay,
     truncateGhost,
     type Suggestion,
@@ -468,16 +468,16 @@
 
   /** Draw the suffix after the cursor. The decoration starts one cell later so
    *  it never covers the cursor (block or bar) with ghost text. */
-  function showGhost(s: Suggestion) {
-    if (!term) return;
+  function showGhost(s: Suggestion): boolean {
+    if (!term) return false;
     const buf = term.buffer.active;
     const cursorX = buf.cursorX;
     const gap = 1;
     const x = cursorX + gap;
     const room = term.cols - x;
-    if (room <= 0) return;
+    if (room <= 0) return false;
     const display = truncateGhost(s.text, term.cols, cursorX + gap);
-    if (!display) return;
+    if (!display) return false;
 
     ghostDecoration?.dispose();
     ghostMarker?.dispose();
@@ -491,7 +491,7 @@
     if (!decoration) {
       ghostMarker.dispose();
       ghostMarker = undefined;
-      return;
+      return false;
     }
     ghostDecoration = decoration;
     // The full suffix stays in state: accepting it types the whole command, not
@@ -512,6 +512,7 @@
     };
     if (decoration.element) paint(decoration.element);
     decoration.onRender(paint);
+    return true;
   }
 
   /** Type the accepted suffix into the shell line — no Enter, no execution. */
@@ -563,6 +564,9 @@
   async function refreshGhost() {
     const gen = ++refreshGen;
     if (!autoCompleteOn || !connected) return;
+    // A finished request remains explained until the user's next input. Shell
+    // output can redraw the prompt and must not erase the result immediately.
+    if (completionNotice) return;
     if (search.open || history.open || structured) return clearGhost();
     if (!term || term.hasSelection()) return clearGhost();
     const focused =
@@ -578,7 +582,6 @@
     if (gen !== refreshGen) return;
     const now = promptLineState();
     if (!now || !now.atEnd || !now.clean || now.typed !== state.typed) return clearGhost();
-    if (completionNotice) return;
     if (completionPending) return;
     if (!preferAi) {
       const hist = historySuggestion(
@@ -690,7 +693,10 @@
     const cached = completionCache.get(key);
     if (cached) {
       completionPending = false;
-      return showGhost({ text: cached, source: "ai" });
+      if (!showGhost({ text: cached, source: "ai" })) {
+        completionNotice = t("ai.inline.cannotDisplay");
+      }
+      return;
     }
 
     completionPending = true;
@@ -702,11 +708,15 @@
     if (completionHandle !== handle) return;
     completionHandle = undefined;
     completionPending = false;
-    const suffix = raw ? normalizeCompletion(raw, line) : null;
-    if (!suffix) {
-      if (preferAi) {
-        completionNotice = t(raw === null ? "ai.inline.failed" : "ai.inline.noSuggestion");
-      }
+    const now = promptLineState();
+    if (!now?.atEnd || !now.clean || now.typed !== line) {
+      completionNotice = t("ai.inline.lineChanged");
+      return;
+    }
+    const outcome = completionOutcome(raw, line);
+    if (outcome.kind !== "suggestion") {
+      completionNotice = t(outcome.kind === "failed" ? "ai.inline.failed" :
+        outcome.kind === "invalid" ? "ai.inline.invalidSuggestion" : "ai.inline.noSuggestion");
       // A cancelled request resolves null too, but then the handle is no longer
       // ours; here the request really ended without an answer.
       if (raw === null && (!completionFailureNotified || preferAi)) {
@@ -718,13 +728,14 @@
       }
       return;
     }
-    const now = promptLineState();
-    if (!now?.atEnd || !now.clean || now.typed !== line) return;
+    const suffix = outcome.suffix;
     if (completionCache.size >= COMPLETION_CACHE_MAX) {
       completionCache.delete(completionCache.keys().next().value as string);
     }
     completionCache.set(key, suffix);
-    showGhost({ text: suffix, source: "ai" });
+    if (!showGhost({ text: suffix, source: "ai" })) {
+      completionNotice = t("ai.inline.cannotDisplay");
+    }
   }
 
   function confirmInlineConsent() {
