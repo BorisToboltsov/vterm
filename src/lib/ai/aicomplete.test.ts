@@ -39,7 +39,6 @@ function input(over: Partial<CompletionInput> = {}): CompletionInput {
     settings: settings(),
     line: "git st",
     tail: "boris@prod:~$ systemctl status nginx\nactive (running)",
-    cwd: "/var/www",
     shell: "zsh",
     isLocal: false,
     scope: "line+tail",
@@ -62,10 +61,10 @@ describe("completionSystemPrompt", () => {
 });
 
 describe("completionUserMessage", () => {
-  it("names the shell, host and cwd, and includes the redacted tail", () => {
+  it("names the shell and host, redacts the tail and omits the private cwd", () => {
     const m = completionUserMessage(input({ tail: "TOKEN=secret123\nok" }));
     expect(m).toContain("Shell: zsh");
-    expect(m).toContain("CWD: /var/www");
+    expect(m).not.toContain("CWD:");
     expect(m).toContain("‹redacted›");
     expect(m).not.toContain("secret123");
     expect(m).toContain("Current input: git st");
@@ -114,6 +113,12 @@ describe("completionRequest", () => {
     const req = completionRequest(input({ settings: s }), "stream-3");
     expect(req!.endpointId).toBe("ep2");
     expect(req!.model).toBe("qwen2.5-coder:1.5b");
+  });
+
+  it("uses the completion endpoint's configured timeout", () => {
+    const s = settings();
+    s.endpoints[0].timeoutSec = 60;
+    expect(completionRequest(input({ settings: s }), "stream-4")?.timeoutSecs).toBe(60);
   });
 });
 

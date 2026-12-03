@@ -27,6 +27,22 @@ describe("inline AI completion guard", () => {
     expect(gate).toContain("completionReady(settings.ai)");
   });
 
+  it("waits for typing to stop and does not retry the same line after a result", () => {
+    const src = read("lib/terminal/Terminal.svelte");
+    const start = src.indexOf("async function refreshGhost()");
+    const end = src.indexOf("function requestAiGhost()", start);
+    const refresh = src.slice(start, end);
+    expect(refresh.includes("remainingAiDelay(lastInputAt, Date.now(), COMPLETION_DEBOUNCE_MS)")).toBe(true);
+    expect(refresh.includes("aiAttemptedLine === now.typed")).toBe(true);
+    expect(refresh.indexOf("remainingAiDelay(")).toBeLessThan(refresh.indexOf("startAiCompletion(now.typed)"));
+  });
+
+  it("shows an inline result when an explicit AI request has no completion", () => {
+    const src = read("lib/terminal/Terminal.svelte");
+    expect(src.includes('"ai.inline.noSuggestion"')).toBe(true);
+    expect(src.includes("completionPending || ghost || completionNotice")).toBe(true);
+  });
+
   it("the quick-ask overlay is a view of the same chat, not a second send path", () => {
     const src = read("lib/ai/AiQuickAsk.svelte");
     expect(src).toMatch(/buildContext\(/);

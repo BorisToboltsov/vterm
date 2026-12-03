@@ -47,6 +47,11 @@ export function completionEligible(line: string, minChars = 2): boolean {
   return typed.length >= minChars && !/[\r\n]/.test(line) && line.length <= 500;
 }
 
+/** Time left before an automatic AI request after the latest input. */
+export function remainingAiDelay(lastInputAt: number, now: number, debounceMs: number): number {
+  return Math.max(0, debounceMs - (now - lastInputAt));
+}
+
 /**
  * Turn a model reply into the suffix to append to `line`, or null when the reply
  * is not a usable completion. The model is told to return only the suffix, but it
@@ -56,11 +61,12 @@ export function completionEligible(line: string, minChars = 2): boolean {
  * hides a CR is a command the user did not review.
  */
 export function normalizeCompletion(raw: string, line: string, maxLen = 200): string | null {
-  let s = raw.replace(/\r/g, "").trim();
-  if (!s) return null;
+  // Leading whitespace can be the separator before the next shell argument.
+  let s = raw.trimEnd();
+  if (!s.trim()) return null;
 
-  const fence = /^```[a-zA-Z]*[ \t]*\n?([\s\S]*?)\n?```$/.exec(s);
-  if (fence) s = fence[1].trim();
+  const fence = /^```[a-zA-Z]*[ \t]*\n?([\s\S]*?)\n?```$/.exec(s.trim());
+  if (fence) s = fence[1].trimEnd();
   if (!s || s.includes("\n")) return null;
 
   // A whole command: keep only what the user has not typed yet.
@@ -97,7 +103,9 @@ export function isAcceptSuggestionKey(e: {
   altKey?: boolean;
   shiftKey: boolean;
 }): boolean {
-  if (e.key === "ArrowRight" || e.key === "End") return true;
+  if (e.key === "ArrowRight" || e.key === "End") {
+    return !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+  }
   return (
     e.ctrlKey &&
     !e.metaKey &&

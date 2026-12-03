@@ -5,6 +5,7 @@ import {
   isAcceptSuggestionKey,
   isRequestAiKey,
   normalizeCompletion,
+  remainingAiDelay,
   truncateGhost,
 } from "./autocomplete";
 
@@ -40,6 +41,14 @@ describe("completionEligible", () => {
   });
 });
 
+describe("remainingAiDelay", () => {
+  it("waits for the last keystroke, not the first one", () => {
+    expect(remainingAiDelay(1000, 1030, 350)).toBe(320);
+    expect(remainingAiDelay(1120, 1150, 350)).toBe(320);
+    expect(remainingAiDelay(1120, 1470, 350)).toBe(0);
+  });
+});
+
 describe("normalizeCompletion", () => {
   it("keeps a suffix the model returns as-is", () => {
     expect(normalizeCompletion("atus", "git st")).toBe("atus");
@@ -47,6 +56,11 @@ describe("normalizeCompletion", () => {
 
   it("strips the typed prefix when the model returns the whole command", () => {
     expect(normalizeCompletion("git status", "git st")).toBe("atus");
+  });
+
+  it("preserves the separator before a new argument", () => {
+    expect(normalizeCompletion(" status", "git")).toBe(" status");
+    expect(normalizeCompletion("git status", "git")).toBe(" status");
   });
 
   it("unwraps a fenced block", () => {
@@ -77,7 +91,7 @@ describe("truncateGhost", () => {
 });
 
 describe("isAcceptSuggestionKey", () => {
-  const key = (key: string, extra: Partial<{ ctrlKey: boolean; shiftKey: boolean }> = {}) => ({
+  const key = (key: string, extra: Partial<{ ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }> = {}) => ({
     key,
     ctrlKey: false,
     metaKey: false,
@@ -96,6 +110,14 @@ describe("isAcceptSuggestionKey", () => {
     expect(isAcceptSuggestionKey(key("Enter"))).toBe(false);
     expect(isAcceptSuggestionKey(key("Tab"))).toBe(false);
     expect(isAcceptSuggestionKey(key("f", { ctrlKey: true, shiftKey: true }))).toBe(false);
+  });
+
+  it("leaves modified navigation keys to the shell", () => {
+    for (const name of ["ArrowRight", "End"]) {
+      for (const modifier of ["ctrlKey", "metaKey", "altKey", "shiftKey"] as const) {
+        expect(isAcceptSuggestionKey(key(name, { [modifier]: true }))).toBe(false);
+      }
+    }
   });
 });
 

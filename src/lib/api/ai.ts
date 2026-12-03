@@ -1,6 +1,6 @@
 // AI assistant (Phase 17, opt-in): chat/models/exec + keychain key ops. All LLM
 // HTTP happens in the Rust broker; the frontend only invokes + listens on events.
-import { call } from "./call";
+import { call, writtenByCall } from "./call";
 import type { AiChatRequest, AiProvider } from "../ai/ai";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -39,6 +39,7 @@ export function startCompletion(
 
   let cancelled = false;
   let finished = false;
+  let started = false;
   let text = "";
   let resolveDone: (value: string | null) => void = () => {};
   const promise = new Promise<string | null>((resolve) => {
@@ -54,28 +55,32 @@ export function startCompletion(
     resolveDone(value);
   };
 
+  const subscribe = async <T>(channel: string, handler: (event: { payload: T }) => void) => {
+    const dispose = await listen<T>(channel, handler);
+    // A user can edit the line while Tauri is still registering a listener.
+    if (finished) dispose();
+    else un.push(dispose);
+  };
+
   void (async () => {
     try {
-      un.push(
-        await listen<string>(`ai://out/${streamId}`, (e) => {
-          if (!cancelled) text += e.payload;
-        }),
-      );
-      un.push(
-        await listen<unknown>(`ai://done/${streamId}`, () => {
-          finish(cancelled ? null : text);
-        }),
-      );
-      un.push(
-        await listen<string>(`ai://error/${streamId}`, (e) => {
-          onError?.(e.payload);
-          finish(null);
-        }),
-      );
-      if (!cancelled) await aiChat(req);
-      else finish(null);
+      await subscribe<string>(`ai://out/${streamId}`, (e) => {
+        if (!cancelled) text += e.payload;
+      });
+      if (cancelled) return;
+      await subscribe<unknown>(`ai://done/${streamId}`, () => {
+        finish(cancelled ? null : text);
+      });
+      if (cancelled) return;
+      await subscribe<string>(`ai://error/${streamId}`, (e) => {
+        if (!cancelled) onError?.(e.payload);
+        finish(null);
+      });
+      if (cancelled) return;
+      started = true;
+      await aiChat(req);
     } catch (err) {
-      onError?.(String(err));
+      if (!cancelled) onError?.(String(err));
       finish(null);
     }
   })();
@@ -85,7 +90,7 @@ export function startCompletion(
     cancel: () => {
       if (finished) return;
       cancelled = true;
-      void cancelAiChat(streamId);
+      if (started) void cancelAiChat(streamId).catch(writtenByCall);
       finish(null);
     },
   };

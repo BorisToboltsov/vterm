@@ -45,12 +45,14 @@
     isAcceptSuggestionKey,
     isRequestAiKey,
     normalizeCompletion,
+    remainingAiDelay,
     truncateGhost,
     type Suggestion,
   } from "./autocomplete";
   import {
     COMPLETION_TAIL_LINES,
     COMPLETION_MIN_CHARS,
+    COMPLETION_DEBOUNCE_MS,
     completionCacheKey,
     completionConsentKey,
     declineCompletionConsent,
@@ -96,7 +98,7 @@
   import { terminalBackground, type ProdTint } from "../appearance/prodtint";
   import { readClipboard, writeClipboard } from "../app/clipboard";
   import { textLines } from "../ai/aicontext";
-  import { isMultilinePaste } from "./termpaste";
+  import { isMultilinePaste, transformTerminalPaste } from "./termpaste";
 
   type Status = "connecting" | "connected" | "closed" | "error";
 
@@ -244,6 +246,7 @@
   let serializer: SerializeAddon | undefined;
   let observer: ResizeObserver;
   let pendingPaste = $state<string | null>(null);
+  let safePaste = $state(false);
 
   // ── Handing the tab to another window (ADR 0017) ───────────────────────────
   // Output events seen since this terminal started listening. The backend holds
@@ -377,7 +380,6 @@
   // then the model for the rest. Accepting writes only the suffix into the shell
   // line; Enter still runs exactly what was typed.
   let connected = false;
-  let cwd = "";
   let ghost = $state<Suggestion | null>(null);
   let ghostDecoration: IDecoration | undefined;
   let ghostMarker: IMarker | undefined;
@@ -386,6 +388,9 @@
   let refreshGen = 0;
   let completionFailureNotified = false;
   let completionError: string | null = null;
+  let completionNotice = $state<string | null>(null);
+  let lastInputAt = Date.now();
+  let aiAttemptedLine: string | null = null;
   /** The user asked for the AI (Ctrl+Shift+Space): skip history until the line
    *  changes, so a history match cannot overwrite the AI answer. */
   let preferAi = false;
@@ -447,6 +452,8 @@
     refreshGen++;
     preferAi = false;
     completionPending = false;
+    completionNotice = null;
+    aiAttemptedLine = null;
     completionHandle?.cancel();
     completionHandle = undefined;
     if (completionTimer) clearTimeout(completionTimer);
@@ -516,6 +523,7 @@
     // The capture sees only user keystrokes; feed the accepted suffix so the
     // line it reconstructs still matches what the shell shows.
     recordTyped(suffix);
+    lastInputAt = Date.now();
     writeToTerminal(sessionId, encoder.encode(suffix)).catch(writtenByCall);
     onactivity?.();
   }
@@ -569,6 +577,8 @@
     if (gen !== refreshGen) return;
     const now = promptLineState();
     if (!now || !now.atEnd || !now.clean || now.typed !== state.typed) return clearGhost();
+    if (completionNotice) return;
+    if (completionPending) return;
     if (!preferAi) {
       const hist = historySuggestion(
         mergeCommands(capturedCommands, autoCompleteHistory),
@@ -576,12 +586,17 @@
       );
       if (hist) return showGhost({ text: hist, source: "history" });
     }
-    // The explicit AI request is already in flight; an output event must not
-    // cancel and restart it.
-    if (preferAi && completionPending) return;
+    // Echo and output events can refresh the display without changing the line.
+    // A completed or failed request must not be sent again for that same input.
+    if (aiAttemptedLine === now.typed) return;
     if (!aiCompleteAllowed) return clearGhost();
     if (now.typed.trim().length < COMPLETION_MIN_CHARS) return clearGhost();
     if (!lineSafeForCompletion(now.typed)) return clearGhost();
+    const wait = remainingAiDelay(lastInputAt, Date.now(), COMPLETION_DEBOUNCE_MS);
+    if (!preferAi && wait > 0) {
+      scheduleGhostRefresh(wait);
+      return;
+    }
     if (!hasCompletionConsent(completionConsent)) {
       if (!isCompletionDeclined(completionConsent)) {
         inlineConsent = {
@@ -603,19 +618,28 @@
 
   /** The explicit "ask the AI" chord: history is skipped for this line, so a
    *  history match cannot hide the answer the user asked for. */
+  function rejectAiRequest(message: string) {
+    clearGhost();
+    completionNotice = message;
+    notifyInfo(message, { source: "ai", sessionId });
+  }
+
   function requestAiGhost() {
     if (!aiCompleteAllowed) {
-      notifyInfo(t("ai.inline.aiOff"), { source: "ai", sessionId });
+      rejectAiRequest(t("ai.inline.aiOff"));
       return;
     }
     const state = promptLineState();
-    if (!state || !state.atEnd || !state.clean || !completionEligible(state.typed)) {
-      clearGhost();
-      notifyInfo(t("ai.inline.empty"), { source: "ai", sessionId });
+    if (!state || !completionEligible(state.typed)) {
+      rejectAiRequest(t("ai.inline.empty"));
+      return;
+    }
+    if (!state.atEnd || !state.clean) {
+      rejectAiRequest(t("ai.inline.cursor"));
       return;
     }
     if (!lineSafeForCompletion(state.typed)) {
-      notifyInfo(t("ai.inline.secretLine"), { source: "ai", sessionId });
+      rejectAiRequest(t("ai.inline.secretLine"));
       return;
     }
     if (!hasCompletionConsent(completionConsent)) {
@@ -629,7 +653,7 @@
         clearGhost();
         preferAi = true;
       } else {
-        notifyInfo(t("ai.inline.declined"), { source: "ai", sessionId });
+        rejectAiRequest(t("ai.inline.declined"));
       }
       return;
     }
@@ -641,13 +665,14 @@
   async function startAiCompletion(line: string) {
     completionHandle?.cancel();
     completionError = null;
+    completionNotice = null;
+    aiAttemptedLine = line;
     const input: CompletionInput = {
       settings: settings.ai,
       line,
       tail: settings.ai.inlineCompleteContext === "line+tail"
         ? bufferText(COMPLETION_TAIL_LINES)
         : "",
-      cwd,
       shell: pasteShell,
       isLocal: local,
       scope: settings.ai.inlineCompleteContext,
@@ -670,9 +695,12 @@
     completionPending = false;
     const suffix = raw ? normalizeCompletion(raw, line) : null;
     if (!suffix) {
+      if (preferAi) {
+        completionNotice = t(raw === null ? "ai.inline.failed" : "ai.inline.noSuggestion");
+      }
       // A cancelled request resolves null too, but then the handle is no longer
       // ours; here the request really ended without an answer.
-      if (raw === null && !completionFailureNotified) {
+      if (raw === null && (!completionFailureNotified || preferAi)) {
         completionFailureNotified = true;
         notifyError(completionError ? describeAiError(completionError) : t("ai.inline.failed"), {
           source: "ai",
@@ -982,29 +1010,36 @@
   async function paste() {
     const text = await readClipboard();
     if (!text) return;
-    if (isMultilinePaste(text)) pendingPaste = text;
-    else term?.paste(text);
+    if (isMultilinePaste(text)) {
+      safePaste = false;
+      pendingPaste = text;
+    } else term?.paste(text);
   }
 
   function finishPaste(text: string) {
+    const pasted = safePaste ? transformTerminalPaste(text, "single") : text;
     pendingPaste = null;
-    term?.paste(text);
+    safePaste = false;
+    term?.paste(pasted);
     term?.focus();
   }
 
   function cancelPaste() {
     pendingPaste = null;
+    safePaste = false;
     term?.focus();
   }
 
-  /**
-   * Type `text` into the prompt as a paste (v1.13: paths of files dropped on a
-   * local terminal). The same xterm paste as the clipboard's — bracketed when
-   * the shell asked for it — so nothing in it runs by itself.
-   */
-  export function pasteText(text: string) {
-    if (text) term?.paste(text);
-    term?.focus();
+  /** Paste external text through the same multi-line review as clipboard text. */
+  export function pasteText(text: string, singleLineOnly = false) {
+    if (!text) return;
+    if (isMultilinePaste(text)) {
+      safePaste = singleLineOnly;
+      pendingPaste = text;
+    } else {
+      term?.paste(text);
+      term?.focus();
+    }
   }
 
   /**
@@ -1210,7 +1245,6 @@
     term.parser.registerOscHandler(7, (payload) => {
       const path = parseOsc7(payload);
       if (path) {
-        cwd = path;
         oncwd?.(path);
         fileLinks?.noteCwd(path);
       }
@@ -1223,7 +1257,6 @@
     term.parser.registerOscHandler(9, (payload) => {
       const path = parseOsc9(payload);
       if (path) {
-        cwd = path;
         oncwd?.(path);
         fileLinks?.noteCwd(path);
       }
@@ -1257,6 +1290,7 @@
     // Forward keystrokes to the remote shell.
     term.onData((d) => {
       onactivity?.();
+      lastInputAt = Date.now();
       // `?` on an empty prompt is the quick-ask leader (v1.37): it never reaches
       // the shell, so the line stays empty and the overlay opens over it.
       if (onAskInline && settings.ai.askPrefix && d === "?" && atEmptyPrompt()) {
@@ -1720,7 +1754,7 @@
   />
   <!-- What the ghost text is and how to take it: a small line over the bottom of
        the terminal, visible only while a suggestion is up or the AI is asked. -->
-  {#if completionPending || ghost}
+  {#if completionPending || ghost || completionNotice}
     <div
       class="pointer-events-none absolute inset-x-3 bottom-1 z-10 flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded bg-panel-alt/90 px-1.5 py-0.5 text-meta text-muted shadow-sm"
       data-testid="ai-inline-hint"
@@ -1739,6 +1773,8 @@
         <span class="ml-auto">
           {ghost.source === "history" ? t("ai.inline.sourceHistory") : t("ai.inline.sourceAi")}
         </span>
+      {:else if completionNotice}
+        <span>{completionNotice}</span>
       {/if}
     </div>
   {/if}
@@ -1765,6 +1801,7 @@
     open={pendingPaste !== null}
     text={pendingPaste ?? ""}
     continuation={pasteShell === "posix"}
+    singleLineOnly={safePaste}
     onpaste={finishPaste}
     oncancel={cancelPaste}
   />

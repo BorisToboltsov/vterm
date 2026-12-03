@@ -461,7 +461,7 @@
       bufferText?: (maxLines?: number) => string;
       find?: () => void;
       focus?: () => void;
-      pasteText?: (text: string) => void;
+      pasteText?: (text: string, singleLineOnly?: boolean) => void;
       pasteInto?: (text: string) => void;
       typedCommands?: () => string[];
       setViewMode?: (structured: boolean) => void;
@@ -1267,11 +1267,10 @@
   function insertAiCommand(sessionId: string, block: string) {
     const text = block.replace(/\r\n?/g, "\n");
     if (!text.trim()) return;
-    // xterm's paste is bracketed when the shell asked for it: a multi-line block
-    // lands in the line editor as one paste, not as a run of Enters.
-    termRefs[sessionId]?.pasteText?.(text);
+    // Terminal.pasteText opens the multi-line review before xterm gets the block.
+    termRefs[sessionId]?.pasteText?.(text, true);
     closeQuickAsk();
-    notifyInfo(t("ai.quick.insertDone"), { source: "ai", sessionId });
+    if (!text.includes("\n")) notifyInfo(t("ai.quick.insertDone"), { source: "ai", sessionId });
   }
 
   /**

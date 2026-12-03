@@ -11,6 +11,7 @@
     open = false,
     text = "",
     continuation = true,
+    singleLineOnly = false,
     onpaste,
     oncancel,
   }: {
@@ -18,6 +19,8 @@
     text?: string;
     /** Backslash continuation is a POSIX-shell operation. */
     continuation?: boolean;
+    /** AI insertions must never send a line break to a shell. */
+    singleLineOnly?: boolean;
     onpaste?: (text: string) => void;
     oncancel?: () => void;
   } = $props();
@@ -26,24 +29,27 @@
   const preview = $derived(transformTerminalPaste(text, mode));
   const risky = $derived(hasPasteStructureRisk(text));
 
-  // Every newly-opened paste starts from the lossless option, including when a
-  // previous dialog used a transformation.
+  // Clipboard pastes start losslessly; AI blocks start as one safe line.
   $effect(() => {
-    if (open) mode = "exact";
+    if (open) mode = singleLineOnly ? "single" : "exact";
   });
 </script>
 
 <Modal {open} title={t("paste.multiTitle")} width="w-[36rem]" onclose={oncancel}>
-  <p class="mb-3 text-xs leading-relaxed text-muted">{t("paste.multiHint")}</p>
+  <p class="mb-3 text-xs leading-relaxed text-muted">
+    {t(singleLineOnly ? "paste.aiSingleLineHint" : "paste.multiHint")}
+  </p>
 
   <div class="space-y-2" role="radiogroup" aria-label={t("paste.multiMode")}>
-    <label class="flex cursor-pointer items-start gap-2 rounded border border-edge px-2.5 py-2 hover:bg-edge/30">
-      <input type="radio" bind:group={mode} value="exact" />
-      <span>
-        <span class="block text-sm text-text">{t("paste.exact")}</span>
-        <span class="block text-caption text-muted">{t("paste.exactHint")}</span>
-      </span>
-    </label>
+    {#if !singleLineOnly}
+      <label class="flex cursor-pointer items-start gap-2 rounded border border-edge px-2.5 py-2 hover:bg-edge/30">
+        <input type="radio" bind:group={mode} value="exact" />
+        <span>
+          <span class="block text-sm text-text">{t("paste.exact")}</span>
+          <span class="block text-caption text-muted">{t("paste.exactHint")}</span>
+        </span>
+      </label>
+    {/if}
     <label class="flex cursor-pointer items-start gap-2 rounded border border-edge px-2.5 py-2 hover:bg-edge/30">
       <input type="radio" bind:group={mode} value="single" />
       <span>
@@ -51,7 +57,7 @@
         <span class="block text-caption text-muted">{t("paste.singleHint")}</span>
       </span>
     </label>
-    {#if continuation}
+    {#if continuation && !singleLineOnly}
       <label class="flex cursor-pointer items-start gap-2 rounded border border-edge px-2.5 py-2 hover:bg-edge/30">
         <input type="radio" bind:group={mode} value="continued" />
         <span>
