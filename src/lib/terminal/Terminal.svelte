@@ -3,7 +3,7 @@
   import { swallow, swallowed } from "../api/diag";
   import { onDestroy, onMount } from "svelte";
   import { tooltip } from "../actions/tooltip";
-  import { Terminal, type IDisposable, type IMarker } from "@xterm/xterm";
+  import { Terminal, type IDecoration, type IDisposable, type IMarker } from "@xterm/xterm";
   import { FitAddon } from "@xterm/addon-fit";
   import { WebglAddon } from "@xterm/addon-webgl";
   import { SearchAddon } from "@xterm/addon-search";
@@ -40,6 +40,29 @@
   import { ctrlVPastes, rightClickEffect } from "./termmouse";
   import { recentUniqueCommands, mergeCommands, createCommandCapture } from "./history";
   import {
+    completionEligible,
+    historySuggestion,
+    isAcceptSuggestionKey,
+    normalizeCompletion,
+    truncateGhost,
+    type Suggestion,
+  } from "./autocomplete";
+  import {
+    COMPLETION_TAIL_LINES,
+    completionCacheKey,
+    completionConsentKey,
+    declineCompletionConsent,
+    grantCompletionConsent,
+    hasCompletionConsent,
+    isCompletionDeclined,
+    lineSafeForCompletion,
+    type CompletionHandle,
+    type CompletionInput,
+  } from "../ai/aicomplete";
+  import { activeEndpoint, aiReady } from "../ai/ai";
+  import { redactSecrets } from "../ai/redact";
+  import AiInlineConsentDialog from "../ai/AiInlineConsentDialog.svelte";
+  import {
     attachSession,
     closedEvent,
     connectSession,
@@ -53,6 +76,7 @@
     readShellHistory,
     resizePty,
     sftpList,
+    startCompletion,
     watchLocalSubmits,
     writeToTerminal,
   } from "../api";
@@ -82,6 +106,8 @@
     local = false,
     pasteShell = "posix",
     tint = null,
+    prod = false,
+    noAi = false,
     focusOnConnect = true,
     adopt = null,
     replay = null,
@@ -97,6 +123,7 @@
     onoutput,
     oncwd,
     onExplain,
+    onAskInline,
     onselection,
     onlocalshell,
     onviewmode,
@@ -118,6 +145,10 @@
     pasteShell?: CdShell;
     /** Background tint of a prod session (prodtint.ts); null = theme as is. */
     tint?: ProdTint | null;
+    /** The server carries a prod tag — AI completion is off unless allowed in settings. */
+    prod?: boolean;
+    /** The server is `noAi`: the AI completion must not send anything. */
+    noAi?: boolean;
     /** Take the keyboard once the session connects. Only the pane in focus does
      *  (v1.2): a terminal reconnecting in the pane next to it must not pull the
      *  cursor out from under whatever the user is typing. Read at connect time. */
@@ -165,6 +196,9 @@
     /** Hand the current selection to the AI assistant (Phase 41). Omitted when the
      *  assistant is unavailable, which also hides the menu item. */
     onExplain?: (selection: string) => void;
+    /** `?` at an empty prompt opens the quick-ask overlay. Omitted when the
+     *  assistant is unavailable or the prefix is disabled in settings. */
+    onAskInline?: () => void;
     /** Lines in the current selection (0 = none) — drives the session bar's "Ask
      *  AI" and the AI chat's "what will be sent" caption. */
     onselection?: (lines: number) => void;
@@ -333,6 +367,239 @@
     for (const cmd of capture.feed(data)) {
       capturedCommands = [cmd, ...capturedCommands.filter((c) => c !== cmd)].slice(0, CAPTURE_CAP);
     }
+  }
+
+  // ── Inline completion (v1.37) ───────────────────────────────────────────────
+  // Ghost text after the cursor: the user's own history first (offline, instant),
+  // then the model for the rest. Accepting writes only the suffix into the shell
+  // line; Enter still runs exactly what was typed.
+  let connected = false;
+  let cwd = "";
+  let ghost = $state<Suggestion | null>(null);
+  let ghostDecoration: IDecoration | undefined;
+  let ghostMarker: IMarker | undefined;
+  let completionHandle: CompletionHandle | undefined;
+  let completionTimer: ReturnType<typeof setTimeout> | undefined;
+  let refreshGen = 0;
+  let inlineConsent = $state<{ line: string; tail: string } | null>(null);
+  /** The shell's history file, loaded once per session and merged with the live
+   *  capture on every lookup. */
+  let autoCompleteHistory: string[] = [];
+  let autoCompleteHistoryPromise: Promise<void> | null = null;
+  /** Suffixes by request shape: a line typed again is answered from memory. */
+  const completionCache = new Map<string, string>();
+  const COMPLETION_CACHE_MAX = 100;
+
+  const autoCompleteOn = $derived(settings.ai.inlineComplete !== "off");
+  const aiCompleteOn = $derived(
+    settings.ai.inlineComplete === "ai" || settings.ai.inlineComplete === "both",
+  );
+  const endpoint = $derived(activeEndpoint(settings.ai));
+  const aiCompleteAllowed = $derived(
+    aiCompleteOn && !noAi && (!prod || settings.ai.inlineCompleteOnProd) && aiReady(settings.ai),
+  );
+  const completionConsent = $derived(
+    completionConsentKey(sessionId, endpoint?.id, settings.ai.inlineCompleteContext),
+  );
+
+  /** The line as the shell shows it: what was typed, whether the cursor is at
+   *  its end, and whether the line was edited only by typing (arrows, Tab and
+   *  Ctrl-A/E make the capture unreliable — then no suggestion). */
+  function promptLineState(): { typed: string; atEnd: boolean; clean: boolean } | null {
+    if (!term) return null;
+    const buf = term.buffer.active;
+    if (buf.type !== "normal") return null;
+    const line = buf.getLine(buf.baseY + buf.cursorY);
+    if (!line) return null;
+    const full = line.translateToString(false);
+    const after = full.slice(buf.cursorX);
+    const peek = capture.peek();
+    return { typed: peek.line, atEnd: after.length === 0, clean: !peek.dirty };
+  }
+
+  /** `?` at an empty, untouched prompt — the quick-ask leader. The prompt itself
+   *  is not in the capture, so an empty capture means nothing typed on this line. */
+  function atEmptyPrompt(): boolean {
+    if (!term || term.buffer.active.type !== "normal" || term.hasSelection()) return false;
+    const peek = capture.peek();
+    return peek.line === "" && !peek.dirty;
+  }
+
+  function clearGhost() {
+    refreshGen++;
+    completionHandle?.cancel();
+    completionHandle = undefined;
+    if (completionTimer) clearTimeout(completionTimer);
+    completionTimer = undefined;
+    ghostDecoration?.dispose();
+    ghostDecoration = undefined;
+    ghostMarker?.dispose();
+    ghostMarker = undefined;
+    ghost = null;
+  }
+
+  /** Draw the suffix after the cursor. The decoration starts one cell later so
+   *  it never covers the cursor (block or bar) with ghost text. */
+  function showGhost(s: Suggestion) {
+    if (!term) return;
+    const buf = term.buffer.active;
+    const cursorX = buf.cursorX;
+    const gap = 1;
+    const x = cursorX + gap;
+    const room = term.cols - x;
+    if (room <= 0) return;
+    const display = truncateGhost(s.text, term.cols, cursorX + gap);
+    if (!display) return;
+
+    ghostDecoration?.dispose();
+    ghostMarker?.dispose();
+    ghostMarker = term.registerMarker(0);
+    const decoration = term.registerDecoration({
+      marker: ghostMarker,
+      x,
+      width: Math.min(display.length, room),
+      layer: "top",
+    });
+    if (!decoration) {
+      ghostMarker.dispose();
+      ghostMarker = undefined;
+      return;
+    }
+    ghostDecoration = decoration;
+    // The full suffix stays in state: accepting it types the whole command, not
+    // the ellipsis the row had room for.
+    ghost = { ...s };
+
+    const paint = (el: HTMLElement) => {
+      el.textContent = display;
+      el.style.color = "var(--color-muted, #91a1b8)";
+      el.style.opacity = "0.72";
+      el.style.pointerEvents = "none";
+      el.style.userSelect = "none";
+      el.style.whiteSpace = "pre";
+      el.style.fontFamily = term.options.fontFamily ?? "";
+      el.style.fontSize = `${term.options.fontSize}px`;
+      el.style.lineHeight = `${term.options.lineHeight ?? 1}`;
+      el.style.backgroundColor = "transparent";
+    };
+    if (decoration.element) paint(decoration.element);
+    decoration.onRender(paint);
+  }
+
+  /** Type the accepted suffix into the shell line — no Enter, no execution. */
+  function acceptGhost() {
+    if (!ghost) return;
+    const state = promptLineState();
+    const suffix = ghost.text;
+    clearGhost();
+    if (!state?.atEnd || !suffix) return;
+    // The capture sees only user keystrokes; feed the accepted suffix so the
+    // line it reconstructs still matches what the shell shows.
+    recordTyped(suffix);
+    writeToTerminal(sessionId, encoder.encode(suffix)).catch(writtenByCall);
+    onactivity?.();
+  }
+
+  function scheduleGhostRefresh(delay = 40) {
+    if (completionTimer) clearTimeout(completionTimer);
+    completionTimer = setTimeout(() => {
+      completionTimer = undefined;
+      void refreshGhost();
+    }, delay);
+  }
+
+  function ensureAutoCompleteHistory(): Promise<void> {
+    if (!autoCompleteHistoryPromise) {
+      autoCompleteHistoryPromise = (async () => {
+        try {
+          autoCompleteHistory = recentUniqueCommands(await readShellHistory(sessionId));
+        } catch {
+          autoCompleteHistory = [];
+        }
+      })();
+    }
+    return autoCompleteHistoryPromise;
+  }
+
+  async function refreshGhost() {
+    const gen = ++refreshGen;
+    if (!autoCompleteOn || !connected) return;
+    if (search.open || history.open || structured) return clearGhost();
+    if (!term || term.hasSelection()) return clearGhost();
+    if (document.activeElement !== term.textarea) return clearGhost();
+    const state = promptLineState();
+    if (!state || !state.atEnd || !state.clean) return clearGhost();
+    if (!completionEligible(state.typed)) return clearGhost();
+
+    await ensureAutoCompleteHistory();
+    // The read can take a moment on first use; the line may have moved on.
+    if (gen !== refreshGen) return;
+    const now = promptLineState();
+    if (!now || !now.atEnd || !now.clean || now.typed !== state.typed) return clearGhost();
+    const hist = historySuggestion(
+      mergeCommands(capturedCommands, autoCompleteHistory),
+      now.typed,
+    );
+    if (hist) return showGhost({ text: hist, source: "history" });
+    if (!aiCompleteAllowed) return clearGhost();
+    if (!lineSafeForCompletion(now.typed)) return clearGhost();
+    if (!hasCompletionConsent(completionConsent)) {
+      if (!isCompletionDeclined(completionConsent)) {
+        inlineConsent = {
+          line: now.typed,
+          tail: settings.ai.inlineCompleteContext === "line+tail"
+            ? bufferText(COMPLETION_TAIL_LINES)
+            : "",
+        };
+      }
+      return clearGhost();
+    }
+    await startAiCompletion(now.typed);
+  }
+
+  async function startAiCompletion(line: string) {
+    completionHandle?.cancel();
+    const input: CompletionInput = {
+      settings: settings.ai,
+      line,
+      tail: settings.ai.inlineCompleteContext === "line+tail"
+        ? bufferText(COMPLETION_TAIL_LINES)
+        : "",
+      cwd,
+      shell: pasteShell,
+      isLocal: local,
+      scope: settings.ai.inlineCompleteContext,
+    };
+    const key = completionCacheKey(input);
+    const cached = completionCache.get(key);
+    if (cached) return showGhost({ text: cached, source: "ai" });
+
+    const handle = startCompletion(input);
+    completionHandle = handle;
+    const raw = await handle.promise;
+    if (completionHandle !== handle) return;
+    completionHandle = undefined;
+    const suffix = raw ? normalizeCompletion(raw, line) : null;
+    if (!suffix) return;
+    const now = promptLineState();
+    if (!now?.atEnd || !now.clean || now.typed !== line) return;
+    if (completionCache.size >= COMPLETION_CACHE_MAX) {
+      completionCache.delete(completionCache.keys().next().value as string);
+    }
+    completionCache.set(key, suffix);
+    showGhost({ text: suffix, source: "ai" });
+  }
+
+  function confirmInlineConsent() {
+    grantCompletionConsent(completionConsent);
+    const pending = inlineConsent;
+    inlineConsent = null;
+    if (pending) void startAiCompletion(pending.line);
+  }
+
+  function cancelInlineConsent() {
+    declineCompletionConsent(completionConsent);
+    inlineConsent = null;
   }
 
   async function openHistory() {
@@ -841,6 +1108,7 @@
     term.parser.registerOscHandler(7, (payload) => {
       const path = parseOsc7(payload);
       if (path) {
+        cwd = path;
         oncwd?.(path);
         fileLinks?.noteCwd(path);
       }
@@ -853,6 +1121,7 @@
     term.parser.registerOscHandler(9, (payload) => {
       const path = parseOsc9(payload);
       if (path) {
+        cwd = path;
         oncwd?.(path);
         fileLinks?.noteCwd(path);
       }
@@ -886,9 +1155,17 @@
     // Forward keystrokes to the remote shell.
     term.onData((d) => {
       onactivity?.();
-      if (historyEnabled) recordTyped(d);
+      // `?` on an empty prompt is the quick-ask leader (v1.37): it never reaches
+      // the shell, so the line stays empty and the overlay opens over it.
+      if (onAskInline && settings.ai.askPrefix && d === "?" && atEmptyPrompt()) {
+        onAskInline();
+        return;
+      }
+      if (historyEnabled || autoCompleteOn || onAskInline) recordTyped(d);
+      clearGhost();
       writeToTerminal(sessionId, encoder.encode(d)).catch(writtenByCall);
       onkeys?.(d);
+      if (autoCompleteOn) scheduleGhostRefresh(60);
     });
 
     // Which screen is up — a full-screen program or the shell — for keys mode of
@@ -915,6 +1192,22 @@
     // Plain Ctrl+C is left untouched so it still sends SIGINT.
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
+      // A ghost suggestion owns → / End / Ctrl+F and Esc. Any other key dismisses
+      // it and goes on to the shell — Enter included, so a suggestion is never
+      // run by reflex.
+      if (ghost) {
+        if (isAcceptSuggestionKey(e)) {
+          e.preventDefault();
+          acceptGhost();
+          return false;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          clearGhost();
+          return false;
+        }
+        clearGhost();
+      }
       // Window-level app shortcuts — new tab (⌘T / Ctrl+Shift+T) and command palette
       // (⌘K / Ctrl+Shift+K). Release them so xterm doesn't consume Ctrl+Shift+<key>
       // as a control code (byte to the PTY + stopPropagation); the event then bubbles
@@ -984,10 +1277,14 @@
         // Mirror raw output into the structured view while it's open.
         if (structured) feedJson(text);
         onoutput?.();
+        // The echo of a keystroke (or the end of a command) is when the prompt
+        // line is stable enough to suggest against.
+        if (autoCompleteOn) scheduleGhostRefresh(30);
       }),
     );
     unlisten.push(
       await listen(closedEvent(sessionId), () => {
+        connected = false;
         onstatus?.("closed");
         const msg = local ? "[shell exited]" : "[connection closed]";
         term.write(`\r\n\x1b[33m${msg}\x1b[0m\r\n`);
@@ -1076,6 +1373,7 @@
 
   /** Open the session this tab asked for; false when it could not be. */
   async function connect(): Promise<boolean> {
+    connected = false;
     onstatus?.("connecting");
     try {
       if (local) {
@@ -1107,10 +1405,13 @@
         }
       }
       live = true;
+      connected = true;
       onstatus?.("connected");
       if (focusOnConnect) term.focus();
+      if (autoCompleteOn) void ensureAutoCompleteHistory();
       return true;
     } catch (err) {
+      connected = false;
       onstatus?.("error", String(err));
       term.write(`\r\n\x1b[31m${String(err)}\x1b[0m\r\n`);
       return false;
@@ -1260,6 +1561,10 @@
     observer?.disconnect();
     container?.removeEventListener("wheel", onZoomWheel, { capture: true });
     unlisten.forEach((u) => u());
+    completionHandle?.cancel();
+    if (completionTimer) clearTimeout(completionTimer);
+    ghostDecoration?.dispose();
+    ghostMarker?.dispose();
     // The session is NOT ended here (ADR 0017): it belongs to the tab, not to
     // this component — `closeTabFully` ends it. A tab handed to another window
     // unmounts its terminal while the session lives on.
@@ -1327,6 +1632,19 @@
     continuation={pasteShell === "posix"}
     onpaste={finishPaste}
     oncancel={cancelPaste}
+  />
+  <!-- The first AI completion of a session asks once: what leaves, to which
+       endpoint, and that a suggestion never runs by itself. -->
+  <AiInlineConsentDialog
+    open={inlineConsent !== null}
+    endpointName={endpoint?.name ?? ""}
+    endpointUrl={endpoint?.baseUrl ?? ""}
+    scope={settings.ai.inlineCompleteContext}
+    preview={inlineConsent
+      ? redactSecrets([inlineConsent.line, inlineConsent.tail].filter(Boolean).join("\n")).text
+      : ""}
+    onconfirm={confirmInlineConsent}
+    oncancel={cancelInlineConsent}
   />
   <!-- Full-buffer search overlay (Phase 10). It never grows past its pane: the
        field shrinks first, then the buttons wrap to a second row, and that row

@@ -2,6 +2,12 @@
 // HTTP happens in the Rust broker; the frontend only invokes + listens on events.
 import { call } from "./call";
 import type { AiChatRequest, AiProvider } from "../ai/ai";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  completionRequest,
+  type CompletionHandle,
+  type CompletionInput,
+} from "../ai/aicomplete";
 
 // ── AI assistant (Phase 17, opt-in) ─────────────────────────────────────────────
 // All LLM HTTP happens in the Rust broker; the frontend only invokes a command and
@@ -15,6 +21,69 @@ export function aiChat(req: AiChatRequest): Promise<void> {
 /** Stop an in-flight chat stream (the chat's Stop button). No-op if already done. */
 export function cancelAiChat(streamId: string): Promise<void> {
   return call<void>("cancel_ai_chat", { streamId });
+}
+
+/**
+ * Start one inline completion request (v1.37). The promise resolves with the
+ * model's raw text — the caller validates it — or null when it was cancelled,
+ * failed or produced nothing. Listeners are registered before the request so no
+ * token is missed; cancelling aborts the broker request and removes them.
+ */
+export function startCompletion(i: CompletionInput): CompletionHandle {
+  const streamId = crypto.randomUUID();
+  const req = completionRequest(i, streamId);
+  if (!req) return { promise: Promise.resolve(null), cancel: () => {} };
+
+  let cancelled = false;
+  let finished = false;
+  let text = "";
+  let resolveDone: (value: string | null) => void = () => {};
+  const promise = new Promise<string | null>((resolve) => {
+    resolveDone = resolve;
+  });
+  const un: UnlistenFn[] = [];
+
+  const finish = (value: string | null) => {
+    if (finished) return;
+    finished = true;
+    for (const dispose of un) dispose();
+    un.length = 0;
+    resolveDone(value);
+  };
+
+  void (async () => {
+    try {
+      un.push(
+        await listen<string>(`ai://out/${streamId}`, (e) => {
+          if (!cancelled) text += e.payload;
+        }),
+      );
+      un.push(
+        await listen<unknown>(`ai://done/${streamId}`, () => {
+          finish(cancelled ? null : text);
+        }),
+      );
+      un.push(
+        await listen<string>(`ai://error/${streamId}`, () => {
+          finish(null);
+        }),
+      );
+      if (!cancelled) await aiChat(req);
+      else finish(null);
+    } catch {
+      finish(null);
+    }
+  })();
+
+  return {
+    promise,
+    cancel: () => {
+      if (finished) return;
+      cancelled = true;
+      void cancelAiChat(streamId);
+      finish(null);
+    },
+  };
 }
 
 /** Request to list an endpoint's available models (also a reachability check). */

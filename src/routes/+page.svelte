@@ -66,6 +66,7 @@
   import ViewModeToggle from "#lib/ui/ViewModeToggle.svelte";
   import { moveConfirmKeys, nameOf, serversInSubtree, type MoveRequest } from "#lib/servers/tree.ts";
   import {
+    dockDisplay,
     isPanelHidden,
     displayedDocks,
     layout,
@@ -198,7 +199,7 @@
   } from "#lib/stores/workspaces.svelte.ts";
   import { TERMINAL_VIEW, focusedFile, terminalFocused, terminalShown } from "#lib/layout/sessionviews.ts";
   import { beginViewDrag, consumeViewDragClick, viewDrag } from "#lib/stores/viewdrag.svelte.ts";
-  import { removeChat, getChat, askAbout } from "#lib/stores/aichat.svelte.ts";
+  import { removeChat, getChat, askAbout, type AskRequest } from "#lib/stores/aichat.svelte.ts";
   import { forgetCi } from "#lib/stores/ci.svelte.ts";
   import { dockCwd, removeDockState, setDockCwd } from "#lib/stores/dockstate.svelte.ts";
   import { baseName, parentOf, pathHints } from "#lib/files/fspath.ts";
@@ -206,6 +207,7 @@
   import { fileLinksAllowed } from "#lib/terminal/termfiles.ts";
   import { followUpdates, gitCwd, pollsLocalCwd } from "#lib/pathsync/followcwd.ts";
   import { aiReady } from "#lib/ai/ai.ts";
+  import AiQuickAsk from "#lib/ai/AiQuickAsk.svelte";
   import SettingsPanel from "#lib/settings/SettingsPanel.svelte";
   import UtilitiesPanel from "#lib/utilities/UtilitiesPanel.svelte";
   import ServerFormModal from "#lib/servers/ServerFormModal.svelte";
@@ -273,6 +275,7 @@
   import { submitLine } from "#lib/terminal/terminput.ts";
   import {
     isNewTabChord,
+    isAskChord,
     isPaletteChord,
     isSplitDownChord,
     isSplitRightChord,
@@ -1223,15 +1226,70 @@
   // user had put away would undo that choice from across the window.
   const aiOn = $derived(aiReady(settings.ai) && !isPanelHidden("ai"));
 
+  // ── Quick ask (v1.37) ───────────────────────────────────────────────────────
+  // A floating panel over the current terminal, not a dock switch. It is another
+  // view of the same per-session chat: the conversation, the stream and the
+  // consent all live in stores/aichat, so opening the dock later continues it.
+  let quickAsk = $state<{ sessionId: string } | null>(null);
+  // The overlay belongs to the terminal it was opened over; switching tabs closes
+  // it (without pulling focus back to the tab the user just left).
+  $effect(() => {
+    if (quickAsk && tabsState.activeId !== quickAsk.sessionId) quickAsk = null;
+  });
+
+  /** The overlay is the only surface that works with every dock hidden: in focus
+   *  mode (dockDisplay) "Ask AI" must not try to open a panel the user cannot see. */
+  const quickAskForced = $derived(
+    settings.ai.askTarget === "overlay" || dockDisplay.mode !== "normal",
+  );
+
+  function openQuickAsk(sessionId: string, attachment?: AskRequest) {
+    if (!aiOn) return;
+    if (attachment) getChat(sessionId).attachment = attachment;
+    quickAsk = { sessionId };
+  }
+
+  function closeQuickAsk() {
+    const id = quickAsk?.sessionId;
+    quickAsk = null;
+    if (id) termRefs[id]?.focus?.();
+  }
+
+  function toggleQuickAsk() {
+    const id = tabsState.activeId;
+    if (!id) return;
+    if (quickAsk?.sessionId === id) closeQuickAsk();
+    else openQuickAsk(id);
+  }
+
+  /** Put an assistant-proposed command on the prompt, not run it. A multi-line
+   *  block goes through the terminal's paste dialog, like any other paste. */
+  function insertAiCommand(sessionId: string, block: string) {
+    const text = block.replace(/\r\n?/g, "\n");
+    if (!text.trim()) return;
+    // xterm's paste is bracketed when the shell asked for it: a multi-line block
+    // lands in the line editor as one paste, not as a run of Enters.
+    termRefs[sessionId]?.pasteText?.(text);
+    closeQuickAsk();
+    notifyInfo(t("ai.quick.insertDone"), { source: "ai", sessionId });
+  }
+
   /**
    * Attach a terminal selection to the assistant's composer (Phase 41). The user
    * asks about it (or sends the preset question), and the send runs the normal
    * consent dialog, so the text is redacted and previewed before anything leaves
    * the machine — the entry point buys convenience, not access.
+   *
+   * Where it opens follows the "Ask AI" setting; focus mode forces the overlay,
+   * because the dock it would open is off-screen.
    */
   function explainWithAi(sessionId: string, selection: string) {
     const text = selection.trim();
     if (!text) return;
+    if (quickAskForced) {
+      openQuickAsk(sessionId, { source: "selection", context: text });
+      return;
+    }
     askAbout(sessionId, { source: "selection", context: text });
     revealPanel("ai");
   }
@@ -1771,6 +1829,12 @@
     if (scaleStep !== null) {
       e.preventDefault();
       uiScale.step(scaleStep);
+      return;
+    }
+    // ⌘⇧A / Ctrl+Shift+A — the quick-ask overlay over the active terminal.
+    if (isAskChord(e)) {
+      e.preventDefault();
+      toggleQuickAsk();
       return;
     }
     onPaneKey(e);
@@ -3248,14 +3312,21 @@
     <div class="flex shrink-0 items-center gap-1 px-1.5 py-0.5">
       {#if bar.askAi}
         {@const hasSel = (termSelection[tab.sessionId] ?? 0) > 0}
+        {@const overlayAsk = quickAskForced}
         <button
           class="flex items-center rounded p-1 text-muted enabled:hover:bg-edge enabled:hover:text-text disabled:opacity-40"
           data-testid="session-bar-ask-ai"
-          disabled={!hasSel}
-          use:tooltip={hasSel ? t("sessionBar.askAi") : t("sessionBar.askAiNoSelection")}
+          disabled={!overlayAsk && !hasSel}
+          use:tooltip={overlayAsk
+            ? t("sessionBar.askAiOverlay")
+            : hasSel
+              ? t("sessionBar.askAi")
+              : t("sessionBar.askAiNoSelection")}
           aria-label={t("sessionBar.askAi")}
           onclick={() =>
-            explainWithAi(tab.sessionId, termRefs[tab.sessionId]?.selectionText?.() ?? "")}
+            overlayAsk
+              ? openQuickAsk(tab.sessionId)
+              : explainWithAi(tab.sessionId, termRefs[tab.sessionId]?.selectionText?.() ?? "")}
         >
           <Icon name="aiMark" size={14} />
         </button>
@@ -3961,6 +4032,11 @@
                     onExplain={aiOn && servers.find((s) => s.id === tab.serverId)?.noAi !== true
                       ? (sel) => explainWithAi(tab.sessionId, sel)
                       : undefined}
+                    prod={prodTabIds.has(tab.sessionId)}
+                    noAi={servers.find((s) => s.id === tab.serverId)?.noAi === true}
+                    onAskInline={aiOn && servers.find((s) => s.id === tab.serverId)?.noAi !== true
+                      ? () => openQuickAsk(tab.sessionId)
+                      : undefined}
                     onselection={(lines) => (termSelection[tab.sessionId] = lines)}
                     onlocalshell={(kind) => (localShellKind[tab.sessionId] = kind)}
                     onviewmode={(on) => (termStructured[tab.sessionId] = on)}
@@ -4048,6 +4124,31 @@
                     }}
                   />
                 {/key}
+                {#if quickAsk?.sessionId === tab.sessionId}
+                  {@const srv = servers.find((s) => s.id === tab.serverId)}
+                  <!-- The quick-ask overlay: over this terminal, not in a dock.
+                       It is the same per-session chat — the dock continues it. -->
+                  <AiQuickAsk
+                    open
+                    sessionId={tab.sessionId}
+                    title={tab.alias}
+                    getContext={() => gatherAiContext(tab.sessionId)}
+                    chatPromptId={srv?.chatPromptId ?? null}
+                    serverExecMode={srv?.execMode ?? null}
+                    prod={isProdServer(srv)}
+                    noAi={srv?.noAi === true}
+                    isLocal={tab.kind === "local"}
+                    promptVars={aiPromptVarsFor(tab)}
+                    selectionLines={termSelection[tab.sessionId] ?? 0}
+                    hasRecording={!!recordingState[tab.sessionId]}
+                    onclose={closeQuickAsk}
+                    onOpenDock={() => {
+                      revealPanel("ai");
+                      quickAsk = null;
+                    }}
+                    onInsert={(block) => insertAiCommand(tab.sessionId, block)}
+                  />
+                {/if}
                 </div>
                 </div>
                 </div>

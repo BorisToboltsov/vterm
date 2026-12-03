@@ -639,6 +639,43 @@
   {t("settings.aiIncludeMetadata")}
 </label>
 
+<!-- Inline completion in the terminal (v1.37) and where "Ask AI" opens. -->
+<div class="mt-3 flex items-center gap-1 text-xs text-muted">
+  {t("settings.aiInline")}<InfoHint text={t("settings.aiInlineHint")} />
+</div>
+<label class="mt-1 block text-xs text-muted">
+  <span class="flex items-center gap-1">{t("settings.aiInlineMode")}</span>
+  <select class="mt-1 {inputCls}" bind:value={settings.ai.inlineComplete}>
+    <option value="off">{t("settings.aiInlineOff")}</option>
+    <option value="history">{t("settings.aiInlineHistory")}</option>
+    <option value="ai">{t("settings.aiInlineAi")}</option>
+    <option value="both">{t("settings.aiInlineBoth")}</option>
+  </select>
+</label>
+<label class="mt-1 block text-xs text-muted">
+  <span class="flex items-center gap-1">{t("settings.aiInlineContext")}</span>
+  <select class="mt-1 {inputCls}" bind:value={settings.ai.inlineCompleteContext}>
+    <option value="line">{t("settings.aiInlineContextLine")}</option>
+    <option value="line+tail">{t("settings.aiInlineContextTail", { count: "20" })}</option>
+  </select>
+</label>
+<label class="mt-1 flex items-center gap-2 text-xs text-muted">
+  <input type="checkbox" bind:checked={settings.ai.inlineCompleteOnProd} />
+  <span>{t("settings.aiInlineProd")}<InfoHint text={t("settings.aiInlineProdHint")} /></span>
+</label>
+<label class="mt-2 block text-xs text-muted">
+  <span class="flex items-center gap-1">{t("settings.aiAskTarget")}</span>
+  <select class="mt-1 {inputCls}" bind:value={settings.ai.askTarget}>
+    <option value="overlay">{t("settings.aiAskTargetOverlay")}</option>
+    <option value="dock">{t("settings.aiAskTargetDock")}</option>
+  </select>
+  <span class="mt-1 block text-caption text-muted">{t("settings.aiAskTargetHint")}</span>
+</label>
+<label class="mt-1 flex items-center gap-2 text-xs text-muted">
+  <input type="checkbox" bind:checked={settings.ai.askPrefix} />
+  <span>{t("settings.aiAskPrefix")}<InfoHint text={t("settings.aiAskPrefixHint")} /></span>
+</label>
+
 <!-- History caps (Phase 40). Before this, every turn replayed the whole
      conversation — with context attached to each step of a dialog loop the
      request grew without bound, in tokens the user pays for. -->

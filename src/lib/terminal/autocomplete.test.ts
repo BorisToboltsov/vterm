@@ -1,0 +1,99 @@
+import { describe, expect, it } from "vitest";
+import {
+  completionEligible,
+  historySuggestion,
+  isAcceptSuggestionKey,
+  normalizeCompletion,
+  truncateGhost,
+} from "./autocomplete";
+
+describe("historySuggestion", () => {
+  it("returns the suffix of the most recent command that starts with the typed line", () => {
+    const commands = ["git status", "git stash", "git commit"];
+    expect(historySuggestion(commands, "git st")).toBe("atus");
+    expect(historySuggestion(commands, "git ")).toBe("status");
+  });
+
+  it("skips a command equal to the typed line, multi-line entries and non-prefixes", () => {
+    expect(historySuggestion(["git status"], "git status")).toBeNull();
+    expect(historySuggestion(["git status\n--short"], "git ")).toBeNull();
+    expect(historySuggestion(["sudo git status"], "git ")).toBeNull();
+  });
+
+  it("keeps a leading space the user typed on purpose", () => {
+    expect(historySuggestion([" git status"], " git")).toBe(" status");
+  });
+
+  it("returns null for an empty or whitespace-only line", () => {
+    expect(historySuggestion(["git status"], "")).toBeNull();
+    expect(historySuggestion(["git status"], "   ")).toBeNull();
+  });
+});
+
+describe("completionEligible", () => {
+  it("requires a few typed characters and a single line", () => {
+    expect(completionEligible("gi")).toBe(false);
+    expect(completionEligible("git")).toBe(true);
+    expect(completionEligible("git\nstatus")).toBe(false);
+    expect(completionEligible("x".repeat(501))).toBe(false);
+  });
+});
+
+describe("normalizeCompletion", () => {
+  it("keeps a suffix the model returns as-is", () => {
+    expect(normalizeCompletion("atus", "git st")).toBe("atus");
+  });
+
+  it("strips the typed prefix when the model returns the whole command", () => {
+    expect(normalizeCompletion("git status", "git st")).toBe("atus");
+  });
+
+  it("unwraps a fenced block", () => {
+    expect(normalizeCompletion("```bash\natus\n```", "git st")).toBe("atus");
+  });
+
+  it("refuses multi-line, empty, control-character and oversized replies", () => {
+    expect(normalizeCompletion("atus\n--short", "git st")).toBeNull();
+    expect(normalizeCompletion("   ", "git st")).toBeNull();
+    expect(normalizeCompletion("at\tus", "git st")).toBeNull();
+    expect(normalizeCompletion("x".repeat(201), "git st")).toBeNull();
+  });
+
+  it("refuses a reply that is only the typed line", () => {
+    expect(normalizeCompletion("git st", "git st")).toBeNull();
+  });
+});
+
+describe("truncateGhost", () => {
+  it("leaves a suggestion that fits", () => {
+    expect(truncateGhost("atus", 80, 20)).toBe("atus");
+  });
+
+  it("cuts with an ellipsis at the row's end", () => {
+    expect(truncateGhost("abcdefgh", 26, 20)).toBe("abcd…");
+    expect(truncateGhost("abc", 22, 20)).toBe("");
+  });
+});
+
+describe("isAcceptSuggestionKey", () => {
+  const key = (key: string, extra: Partial<{ ctrlKey: boolean; shiftKey: boolean }> = {}) => ({
+    key,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...extra,
+  });
+
+  it("accepts →, End and plain Ctrl+F", () => {
+    expect(isAcceptSuggestionKey(key("ArrowRight"))).toBe(true);
+    expect(isAcceptSuggestionKey(key("End"))).toBe(true);
+    expect(isAcceptSuggestionKey(key("f", { ctrlKey: true }))).toBe(true);
+  });
+
+  it("does not accept Enter, Tab or a modified Ctrl+F", () => {
+    expect(isAcceptSuggestionKey(key("Enter"))).toBe(false);
+    expect(isAcceptSuggestionKey(key("Tab"))).toBe(false);
+    expect(isAcceptSuggestionKey(key("f", { ctrlKey: true, shiftKey: true }))).toBe(false);
+  });
+});

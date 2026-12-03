@@ -66,6 +66,13 @@ export function isNewTabChord(e: KeyChord): boolean {
   return metaChord(e, "t") || ctrlShiftChord(e, "t");
 }
 
+/** ⌘⇧A (macOS) or Ctrl+Shift+A (Windows/Linux) — ask the assistant in a quick
+ *  overlay over the current terminal. Plain Ctrl+A belongs to the shell
+ *  (readline beginning-of-line), so only the Shift form is the app's. */
+export function isAskChord(e: KeyChord): boolean {
+  return metaShiftChord(e, "a") || ctrlShiftChord(e, "a");
+}
+
 /** ⌘⇧<letter> (macOS form with Shift). */
 function metaShiftChord(e: KeyChord, letter: string): boolean {
   return e.metaKey && e.shiftKey && chordLetter(e) === letter;
@@ -141,7 +148,13 @@ export function isPaneChord(e: KeyChord): boolean {
  * Ctrl+K — those belong to the shell.
  */
 export function isAppShortcut(e: KeyChord): boolean {
-  return isPaletteChord(e) || isNewTabChord(e) || isPaneChord(e) || uiScaleChord(e) !== null;
+  return (
+    isPaletteChord(e) ||
+    isNewTabChord(e) ||
+    isAskChord(e) ||
+    isPaneChord(e) ||
+    uiScaleChord(e) !== null
+  );
 }
 
 /** ⌘F (macOS) or Ctrl+Shift+F (Windows/Linux) — full-buffer terminal search.

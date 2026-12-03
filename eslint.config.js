@@ -151,8 +151,8 @@ export default defineConfig(
             why: "an import writes the catalog the preview planned, after the user saw it",
           },
           startChat: {
-            owners: ["src/lib/ai/AiChat.svelte"],
-            why: "one AI turn at a time: the composer checks the chat first, and a raised question becomes a chip, never a send",
+            owners: ["src/lib/ai/AiChat.svelte", "src/lib/ai/AiQuickAsk.svelte"],
+            why: "one AI turn at a time: each composer checks the chat first, and a raised question becomes a chip, never a send",
           },
           sftpOpenAs: {
             owners: ["src/lib/files/FileUserDialog.svelte"],

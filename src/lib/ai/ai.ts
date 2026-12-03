@@ -77,6 +77,18 @@ export const AI_PROMPT_KINDS: AiPromptKind[] = [
   "commit",
 ];
 
+/** Inline command completion in the terminal (v1.37). */
+export type AiInlineComplete = "off" | "history" | "ai" | "both";
+export const AI_INLINE_COMPLETE_MODES: AiInlineComplete[] = ["off", "history", "ai", "both"];
+
+/** What the AI completion may send with the typed line. */
+export type AiInlineCompleteContext = "line" | "line+tail";
+export const AI_INLINE_COMPLETE_CONTEXTS: AiInlineCompleteContext[] = ["line", "line+tail"];
+
+/** Where "Ask AI" opens: the terminal overlay or the AI dock. */
+export type AiAskTarget = "overlay" | "dock";
+export const AI_ASK_TARGETS: AiAskTarget[] = ["overlay", "dock"];
+
 /** One named, editable system prompt. Per-server selection lives on the server
  *  profile (`chatPromptId`), so a prompt itself carries no server link. */
 export interface AiPrompt {
@@ -129,6 +141,20 @@ export interface AiSettings {
    *  language: a Russian UI with English answers is a real preference (replies get
    *  pasted into tickets and greped next to logs). */
   replyLanguage: AiReplyLanguage;
+  /** Inline command completion (v1.37): local history, AI, or both. `off` = none. */
+  inlineComplete: AiInlineComplete;
+  /** What the AI completion sends: the typed line alone, or the line plus a
+   *  bounded tail of terminal output (redacted). Default is the richer one. */
+  inlineCompleteContext: AiInlineCompleteContext;
+  /** Whether AI completion may run on a prod server. Off by default: the typed
+   *  line and the output tail still leave the machine, even though a suggestion
+   *  never executes on its own. */
+  inlineCompleteOnProd: boolean;
+  /** What the "Ask AI" button / context menu opens: the terminal overlay or the
+   *  AI dock. Focus mode (docks hidden) always uses the overlay. */
+  askTarget: AiAskTarget;
+  /** Whether `?` at an empty prompt opens the quick-ask overlay. */
+  askPrefix: boolean;
 }
 
 /** Caps on the user's custom confirm-patterns list (guards against junk/DoS). */
@@ -341,6 +367,11 @@ export function defaultAiSettings(): AiSettings {
     historyLimit: DEFAULT_HISTORY_LIMIT,
     historyCharCap: DEFAULT_HISTORY_CHAR_CAP,
     replyLanguage: "auto",
+    inlineComplete: "both",
+    inlineCompleteContext: "line+tail",
+    inlineCompleteOnProd: false,
+    askTarget: "overlay",
+    askPrefix: true,
   };
 }
 
@@ -540,6 +571,19 @@ export function sanitizeAiSettings(raw: unknown): AiSettings {
     replyLanguage: AI_REPLY_LANGUAGES.includes(r.replyLanguage as AiReplyLanguage)
       ? (r.replyLanguage as AiReplyLanguage)
       : d.replyLanguage,
+    inlineComplete: AI_INLINE_COMPLETE_MODES.includes(r.inlineComplete as AiInlineComplete)
+      ? (r.inlineComplete as AiInlineComplete)
+      : d.inlineComplete,
+    inlineCompleteContext: AI_INLINE_COMPLETE_CONTEXTS.includes(
+      r.inlineCompleteContext as AiInlineCompleteContext,
+    )
+      ? (r.inlineCompleteContext as AiInlineCompleteContext)
+      : d.inlineCompleteContext,
+    inlineCompleteOnProd: r.inlineCompleteOnProd === true,
+    askTarget: AI_ASK_TARGETS.includes(r.askTarget as AiAskTarget)
+      ? (r.askTarget as AiAskTarget)
+      : d.askTarget,
+    askPrefix: typeof r.askPrefix === "boolean" ? r.askPrefix : d.askPrefix,
   };
 }
 
