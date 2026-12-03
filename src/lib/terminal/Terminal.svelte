@@ -63,6 +63,7 @@
   } from "../ai/aicomplete";
   import { activeEndpoint, aiReady } from "../ai/ai";
   import { redactSecrets } from "../ai/redact";
+  import { describeAiError } from "../ai/aierror";
   import AiInlineConsentDialog from "../ai/AiInlineConsentDialog.svelte";
   import {
     attachSession,
@@ -384,6 +385,7 @@
   let completionTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshGen = 0;
   let completionFailureNotified = false;
+  let completionError: string | null = null;
   /** The user asked for the AI (Ctrl+Shift+Space): skip history until the line
    *  changes, so a history match cannot overwrite the AI answer. */
   let preferAi = false;
@@ -635,6 +637,7 @@
 
   async function startAiCompletion(line: string) {
     completionHandle?.cancel();
+    completionError = null;
     const input: CompletionInput = {
       settings: settings.ai,
       line,
@@ -654,7 +657,9 @@
     }
 
     completionPending = true;
-    const handle = startCompletion(input);
+    const handle = startCompletion(input, (message) => {
+      completionError = message;
+    });
     completionHandle = handle;
     const raw = await handle.promise;
     if (completionHandle !== handle) return;
@@ -664,9 +669,12 @@
     if (!suffix) {
       // A cancelled request resolves null too, but then the handle is no longer
       // ours; here the request really ended without an answer.
-      if (!raw && !completionFailureNotified) {
+      if (raw === null && !completionFailureNotified) {
         completionFailureNotified = true;
-        notifyInfo(t("ai.inline.failed"), { source: "ai", sessionId });
+        notifyError(completionError ? describeAiError(completionError) : t("ai.inline.failed"), {
+          source: "ai",
+          sessionId,
+        });
       }
       return;
     }

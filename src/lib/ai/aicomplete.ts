@@ -24,13 +24,15 @@ import { redactSecrets } from "./redact";
 /** How many trailing output lines the "line + tail" scope may carry. */
 export const COMPLETION_TAIL_LINES = 20;
 
-/** A completion is short; more than this means the model ignored the contract. */
-export const COMPLETION_MAX_TOKENS = 48;
+/** A completion is short; more than this means the model ignored the contract.
+ *  Reasoning models may spend some of this budget on their scratchpad, so it is
+ *  not as tight as the visible answer needs. */
+export const COMPLETION_MAX_TOKENS = 256;
 
-/** A suggestion that arrives late is worse than none: the history layer is
- *  already on screen. The broker's read timeout is per read, so a stalled
- *  stream ends here too. */
-export const COMPLETION_TIMEOUT_SEC = 4;
+/** A suggestion that arrives late is worse than none, but a cloud model can take
+ *  a few seconds to its first token; four cut off working endpoints. The history
+ *  layer is already on screen while this waits. */
+export const COMPLETION_TIMEOUT_SEC = 15;
 
 /** Minimum typed characters before asking the model. */
 export const COMPLETION_MIN_CHARS = 3;
@@ -103,16 +105,19 @@ export function completionRequest(i: CompletionInput, streamId: string): AiChatR
   const params: Record<string, unknown> = { ...(parseParams(ep?.params) ?? {}) };
   if (ep?.provider === "anthropic") params.stop_sequences = ["\n"];
   else params.stop = ["\n"];
-  params.temperature = 0.2;
+  // Use the endpoint's own cap when it set one: a reasoning model may require a
+  // minimum budget, and the chat already works with that cap. The stop at a
+  // newline keeps a well-behaved completion short; validation refuses a long one.
+  const maxTokens = ep?.maxTokens ?? COMPLETION_MAX_TOKENS;
   // `merge_params` in the broker lets params override the top-level fields, so
-  // the completion's small budget must win over an endpoint's chat-sized one.
-  params.max_tokens = COMPLETION_MAX_TOKENS;
+  // the same cap has to be in both places.
+  params.max_tokens = maxTokens;
   return {
     ...req,
     // The endpoint's base prompt is a chat persona; a completion has its own
     // narrow contract and must not inherit "answer in prose" instructions.
     system: completionSystemPrompt(),
-    maxTokens: COMPLETION_MAX_TOKENS,
+    maxTokens,
     timeoutSecs: COMPLETION_TIMEOUT_SEC,
     params,
     sessionId: null,

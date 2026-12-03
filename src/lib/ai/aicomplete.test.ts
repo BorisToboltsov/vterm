@@ -85,7 +85,8 @@ describe("completionRequest", () => {
     expect(req!.maxTokens).toBe(COMPLETION_MAX_TOKENS);
     expect(req!.timeoutSecs).toBe(COMPLETION_TIMEOUT_SEC);
     expect(req!.sessionId).toBeNull();
-    expect(req!.params).toMatchObject({ temperature: 0.2, stop: ["\n"] });
+    expect(req!.params).toMatchObject({ stop: ["\n"], max_tokens: COMPLETION_MAX_TOKENS });
+    expect(req!.params).not.toHaveProperty("temperature");
     expect(req!.messages.at(-1)?.content).toContain("Current input: git st");
   });
 

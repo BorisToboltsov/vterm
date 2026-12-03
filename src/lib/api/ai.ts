@@ -29,7 +29,10 @@ export function cancelAiChat(streamId: string): Promise<void> {
  * failed or produced nothing. Listeners are registered before the request so no
  * token is missed; cancelling aborts the broker request and removes them.
  */
-export function startCompletion(i: CompletionInput): CompletionHandle {
+export function startCompletion(
+  i: CompletionInput,
+  onError?: (message: string) => void,
+): CompletionHandle {
   const streamId = crypto.randomUUID();
   const req = completionRequest(i, streamId);
   if (!req) return { promise: Promise.resolve(null), cancel: () => {} };
@@ -64,13 +67,15 @@ export function startCompletion(i: CompletionInput): CompletionHandle {
         }),
       );
       un.push(
-        await listen<string>(`ai://error/${streamId}`, () => {
+        await listen<string>(`ai://error/${streamId}`, (e) => {
+          onError?.(e.payload);
           finish(null);
         }),
       );
       if (!cancelled) await aiChat(req);
       else finish(null);
-    } catch {
+    } catch (err) {
+      onError?.(String(err));
       finish(null);
     }
   })();
