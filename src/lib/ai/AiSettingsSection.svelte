@@ -172,11 +172,6 @@
   }
 
   const ai = $derived(settings.ai);
-  const selectedInlineEndpoint = $derived(
-    settings.ai.inlineCompleteEndpointId
-      ? (settings.ai.endpoints.find((e) => e.id === settings.ai.inlineCompleteEndpointId) ?? null)
-      : null,
-  );
 
   function addEndpoint(ep: AiEndpoint) {
     advancedOpen[ep.id] = false; // seed before it renders (bind:open needs a boolean)
@@ -303,6 +298,13 @@
           {providerShort(ep.provider)}
         </span>
         <span class="truncate font-mono text-meta text-muted">{ep.model}</span>
+        {#if settings.ai.inlineCompleteEndpointId === ep.id}
+          <span
+            class="shrink-0 rounded-full bg-accent/15 px-1.5 py-0.5 text-caption text-accent"
+            use:tooltip={t("settings.aiInlineCompletionUse")}
+            >✦</span
+          >
+        {/if}
         <span class="ml-auto"></span>
         {#if checkResult[ep.id]?.ok}
           <span class="shrink-0 text-meta text-muted">
@@ -362,6 +364,28 @@
               checked={ai.activeEndpointId === ep.id}
               onchange={() => (settings.ai.activeEndpointId = ep.id)}
             />
+
+            <span class="text-caption text-muted">{t("settings.aiInlineCompletion")}</span>
+            <label class="flex items-center gap-2 text-xs text-muted">
+              <input
+                type="checkbox"
+                data-testid={`ai-inline-endpoint-${ep.id}`}
+                checked={settings.ai.inlineCompleteEndpointId === ep.id}
+                onchange={() =>
+                  (settings.ai.inlineCompleteEndpointId =
+                    settings.ai.inlineCompleteEndpointId === ep.id ? null : ep.id)}
+              />
+              <span
+                >{t("settings.aiInlineCompletionUse")}<InfoHint
+                  text={t("settings.aiInlineCompletionHint")}
+                /></span
+              >
+              {#if settings.ai.inlineCompleteEndpointId === ep.id && !ep.model.trim()}
+                <span class="text-caption text-warn" data-testid="ai-inline-endpoint-no-model">
+                  {t("settings.aiInlineEndpointNoModel")}
+                </span>
+              {/if}
+            </label>
 
             <span class="text-caption text-muted">{t("settings.aiName")}</span>
             <div class="flex gap-2">
@@ -667,25 +691,7 @@
   {/if}
   <p class="mt-1 text-caption text-muted">{t("settings.aiInlineShortcut")}</p>
 </label>
-<label class="mt-1 block text-xs text-muted">
-  <span class="flex items-center gap-1">{t("settings.aiInlineEndpoint")}</span>
-  <select
-    class="mt-1 {inputCls}"
-    value={settings.ai.inlineCompleteEndpointId ?? ""}
-    onchange={(e) => (settings.ai.inlineCompleteEndpointId = e.currentTarget.value || null)}
-  >
-    <option value="">{t("settings.aiInlineEndpointSame")}</option>
-    {#each settings.ai.endpoints as ep (ep.id)}
-      <option value={ep.id}>{ep.name} · {ep.model || t("settings.aiInlineNoModel")}</option>
-    {/each}
-  </select>
-  <span class="mt-1 block text-caption text-muted">{t("settings.aiInlineEndpointHint")}</span>
-  {#if settings.ai.inlineCompleteEndpointId && !selectedInlineEndpoint?.model.trim()}
-    <span class="mt-1 block text-caption text-warn" data-testid="ai-inline-endpoint-no-model">
-      {t("settings.aiInlineEndpointNoModel")}
-    </span>
-  {/if}
-</label>
+<p class="mt-1 text-caption text-muted">{t("settings.aiInlineCompletionFallback")}</p>
 <label class="mt-1 block text-xs text-muted">
   <span class="flex items-center gap-1">{t("settings.aiInlineContext")}</span>
   <select class="mt-1 {inputCls}" bind:value={settings.ai.inlineCompleteContext}>
