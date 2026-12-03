@@ -1534,6 +1534,7 @@ export const ru: Record<MessageKey, string> = {
   "ai.consent.inlineTail": " и последние {count} строк вывода терминала",
   "ai.consent.inlineNote": "Подсказка только дополняет строку. Команда не выполняется, пока вы не нажмёте Enter.",
   "ai.consent.inlineSession": "Согласие действует до закрытия вкладки.",
+  "ai.inline.declined": "ИИ-подсказки отключены до конца сессии. Переоткройте вкладку, чтобы спросить снова.",
   "ai.attach.selection": "Выделение",
   "ai.attach.container": "Контейнер",
   "ai.attach.pod": "Под",

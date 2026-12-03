@@ -1544,6 +1544,7 @@ export const en = {
   "ai.consent.inlineTail": " and the last {count} lines of terminal output",
   "ai.consent.inlineNote": "A suggestion only completes the line. The command does not run until you press Enter.",
   "ai.consent.inlineSession": "This consent lasts until the tab is closed.",
+  "ai.inline.declined": "AI suggestions are off for this session. Reopen the tab to be asked again.",
   "ai.attach.selection": "Terminal selection",
   "ai.attach.container": "Container",
   "ai.attach.pod": "Pod",

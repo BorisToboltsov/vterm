@@ -412,8 +412,9 @@
     if (buf.type !== "normal") return null;
     const line = buf.getLine(buf.baseY + buf.cursorY);
     if (!line) return null;
-    const full = line.translateToString(false);
-    const before = full.slice(0, buf.cursorX);
+    // `translateToString` takes cell columns, so a wide glyph in the prompt
+    // (powerline, emoji) does not shift the cut the way a string slice would.
+    const before = line.translateToString(false, 0, buf.cursorX);
     const peek = capture.peek();
     // A right prompt (zsh RPROMPT, p10k) paints text after the cursor; what
     // matters is that the *typed* text ends at the cursor, not that the row does.
@@ -519,6 +520,9 @@
       autoCompleteHistoryPromise = (async () => {
         try {
           autoCompleteHistory = recentUniqueCommands(await readShellHistory(sessionId));
+          // The first refresh may have gone on without the history (timeout);
+          // once it lands, give the current line another chance.
+          scheduleGhostRefresh(10);
         } catch {
           autoCompleteHistory = [];
         }
@@ -617,6 +621,7 @@
   function cancelInlineConsent() {
     declineCompletionConsent(completionConsent);
     inlineConsent = null;
+    notifyInfo(t("ai.inline.declined"), { source: "ai", sessionId });
   }
 
   async function openHistory() {
