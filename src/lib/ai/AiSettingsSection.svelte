@@ -17,7 +17,7 @@
     HISTORY_CHAR_CAP_RANGE,
     defaultPrompt,
     resolvePromptContent,
-    aiReady,
+    completionReady,
     AI_PROMPT_KINDS,
     type AiProvider,
     type AiPromptKind,
@@ -172,6 +172,11 @@
   }
 
   const ai = $derived(settings.ai);
+  const selectedInlineEndpoint = $derived(
+    settings.ai.inlineCompleteEndpointId
+      ? (settings.ai.endpoints.find((e) => e.id === settings.ai.inlineCompleteEndpointId) ?? null)
+      : null,
+  );
 
   function addEndpoint(ep: AiEndpoint) {
     advancedOpen[ep.id] = false; // seed before it renders (bind:open needs a boolean)
@@ -240,6 +245,9 @@
     settings.ai.endpoints = settings.ai.endpoints.filter((e) => e.id !== id);
     if (settings.ai.activeEndpointId === id) {
       settings.ai.activeEndpointId = settings.ai.endpoints[0]?.id ?? null;
+    }
+    if (settings.ai.inlineCompleteEndpointId === id) {
+      settings.ai.inlineCompleteEndpointId = null;
     }
     deleteId = null;
   }
@@ -652,12 +660,31 @@
     <option value="ai">{t("settings.aiInlineAi")}</option>
     <option value="both">{t("settings.aiInlineBoth")}</option>
   </select>
-  {#if (settings.ai.inlineComplete === "ai" || settings.ai.inlineComplete === "both") && !aiReady(settings.ai)}
+  {#if (settings.ai.inlineComplete === "ai" || settings.ai.inlineComplete === "both") && !completionReady(settings.ai)}
     <p class="mt-1 text-caption text-warn" data-testid="ai-inline-needs-ai">
       {t("settings.aiInlineNeedsAi")}
     </p>
   {/if}
   <p class="mt-1 text-caption text-muted">{t("settings.aiInlineShortcut")}</p>
+</label>
+<label class="mt-1 block text-xs text-muted">
+  <span class="flex items-center gap-1">{t("settings.aiInlineEndpoint")}</span>
+  <select
+    class="mt-1 {inputCls}"
+    value={settings.ai.inlineCompleteEndpointId ?? ""}
+    onchange={(e) => (settings.ai.inlineCompleteEndpointId = e.currentTarget.value || null)}
+  >
+    <option value="">{t("settings.aiInlineEndpointSame")}</option>
+    {#each settings.ai.endpoints as ep (ep.id)}
+      <option value={ep.id}>{ep.name} · {ep.model || t("settings.aiInlineNoModel")}</option>
+    {/each}
+  </select>
+  <span class="mt-1 block text-caption text-muted">{t("settings.aiInlineEndpointHint")}</span>
+  {#if settings.ai.inlineCompleteEndpointId && !selectedInlineEndpoint?.model.trim()}
+    <span class="mt-1 block text-caption text-warn" data-testid="ai-inline-endpoint-no-model">
+      {t("settings.aiInlineEndpointNoModel")}
+    </span>
+  {/if}
 </label>
 <label class="mt-1 block text-xs text-muted">
   <span class="flex items-center gap-1">{t("settings.aiInlineContext")}</span>

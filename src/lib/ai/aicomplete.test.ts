@@ -99,6 +99,22 @@ describe("completionRequest", () => {
     expect(req!.params).toMatchObject({ stop_sequences: ["\n"] });
     expect(req!.params).not.toHaveProperty("stop");
   });
+
+  it("uses the endpoint chosen for completion, not the active chat one", () => {
+    const s = settings();
+    s.endpoints.push({
+      id: "ep2",
+      name: "Fast",
+      provider: "openai",
+      baseUrl: "http://localhost:11434/v1",
+      model: "qwen2.5-coder:1.5b",
+      hasKey: false,
+    });
+    s.inlineCompleteEndpointId = "ep2";
+    const req = completionRequest(input({ settings: s }), "stream-3");
+    expect(req!.endpointId).toBe("ep2");
+    expect(req!.model).toBe("qwen2.5-coder:1.5b");
+  });
 });
 
 describe("lineSafeForCompletion", () => {
@@ -121,6 +137,20 @@ describe("completionCacheKey", () => {
   it("ignores the tail in the line-only scope", () => {
     const a = completionCacheKey(input({ scope: "line" }));
     expect(completionCacheKey(input({ scope: "line", tail: "other" }))).toBe(a);
+  });
+
+  it("changes with the endpoint chosen for completion", () => {
+    const s = settings();
+    s.endpoints.push({
+      id: "ep2",
+      name: "Fast",
+      provider: "openai",
+      baseUrl: "http://localhost:11434/v1",
+      model: "qwen2.5-coder:1.5b",
+      hasKey: false,
+    });
+    s.inlineCompleteEndpointId = "ep2";
+    expect(completionCacheKey(input({ settings: s }))).not.toBe(completionCacheKey(input()));
   });
 });
 

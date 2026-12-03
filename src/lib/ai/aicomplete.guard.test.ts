@@ -24,7 +24,7 @@ describe("inline AI completion guard", () => {
     const gate = src.slice(start, src.indexOf(";", start));
     expect(gate).toContain("!noAi");
     expect(gate).toContain("prod || settings.ai.inlineCompleteOnProd");
-    expect(gate).toContain("aiReady(settings.ai)");
+    expect(gate).toContain("completionReady(settings.ai)");
   });
 
   it("the quick-ask overlay is a view of the same chat, not a second send path", () => {

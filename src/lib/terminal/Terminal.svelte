@@ -61,7 +61,7 @@
     type CompletionHandle,
     type CompletionInput,
   } from "../ai/aicomplete";
-  import { activeEndpoint, aiReady } from "../ai/ai";
+  import { completionEndpoint, completionReady } from "../ai/ai";
   import { redactSecrets } from "../ai/redact";
   import { describeAiError } from "../ai/aierror";
   import AiInlineConsentDialog from "../ai/AiInlineConsentDialog.svelte";
@@ -403,9 +403,12 @@
   const aiCompleteOn = $derived(
     settings.ai.inlineComplete === "ai" || settings.ai.inlineComplete === "both",
   );
-  const endpoint = $derived(activeEndpoint(settings.ai));
+  const endpoint = $derived(completionEndpoint(settings.ai));
   const aiCompleteAllowed = $derived(
-    aiCompleteOn && !noAi && (!prod || settings.ai.inlineCompleteOnProd) && aiReady(settings.ai),
+    aiCompleteOn &&
+      !noAi &&
+      (!prod || settings.ai.inlineCompleteOnProd) &&
+      completionReady(settings.ai),
   );
   const completionConsent = $derived(
     completionConsentKey(sessionId, endpoint?.id, settings.ai.inlineCompleteContext),

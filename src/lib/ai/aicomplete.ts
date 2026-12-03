@@ -13,8 +13,8 @@
 // it is session state, not a persisted preference.
 
 import {
-  activeEndpoint,
-  buildChatRequest,
+  buildChatRequestFor,
+  completionEndpoint,
   parseParams,
   type AiChatRequest,
   type AiSettings,
@@ -94,14 +94,15 @@ export function completionUserMessage(i: CompletionInput): string {
  * left out on purpose — a tab moving to another window must not hold a ghost.
  */
 export function completionRequest(i: CompletionInput, streamId: string): AiChatRequest | null {
-  const req = buildChatRequest(
+  const ep = completionEndpoint(i.settings);
+  const req = buildChatRequestFor(
     i.settings,
+    ep?.id ?? null,
     streamId,
     [{ role: "user", content: completionUserMessage(i) }],
     completionSystemPrompt(),
   );
   if (!req) return null;
-  const ep = activeEndpoint(i.settings);
   const params: Record<string, unknown> = { ...(parseParams(ep?.params) ?? {}) };
   if (ep?.provider === "anthropic") params.stop_sequences = ["\n"];
   else params.stop = ["\n"];
@@ -132,7 +133,7 @@ export function lineSafeForCompletion(line: string): boolean {
 
 /** A small stable cache key. The tail is hashed, not kept: it can be long. */
 export function completionCacheKey(i: CompletionInput): string {
-  const ep = activeEndpoint(i.settings);
+  const ep = completionEndpoint(i.settings);
   const tail = i.scope === "line+tail" ? hash(i.tail) : "";
   return `${ep?.id ?? ""}:${ep?.model ?? ""}:${i.cwd}:${i.line}:${tail}`;
 }

@@ -146,6 +146,9 @@ export interface AiSettings {
   /** What the AI completion sends: the typed line alone, or the line plus a
    *  bounded tail of terminal output (redacted). Default is the richer one. */
   inlineCompleteContext: AiInlineCompleteContext;
+  /** The endpoint inline completion uses. `null` = the active chat endpoint;
+   *  a fast/local model can serve suggestions while the chat uses another one. */
+  inlineCompleteEndpointId: string | null;
   /** Whether AI completion may run on a prod server. Off by default: the typed
    *  line and the output tail still leave the machine, even though a suggestion
    *  never executes on its own. */
@@ -369,6 +372,7 @@ export function defaultAiSettings(): AiSettings {
     replyLanguage: "auto",
     inlineComplete: "both",
     inlineCompleteContext: "line+tail",
+    inlineCompleteEndpointId: null,
     inlineCompleteOnProd: false,
     askTarget: "overlay",
     askPrefix: true,
@@ -579,6 +583,10 @@ export function sanitizeAiSettings(raw: unknown): AiSettings {
     )
       ? (r.inlineCompleteContext as AiInlineCompleteContext)
       : d.inlineCompleteContext,
+    inlineCompleteEndpointId:
+      typeof r.inlineCompleteEndpointId === "string" && ids.has(r.inlineCompleteEndpointId)
+        ? r.inlineCompleteEndpointId
+        : null,
     inlineCompleteOnProd: r.inlineCompleteOnProd === true,
     askTarget: AI_ASK_TARGETS.includes(r.askTarget as AiAskTarget)
       ? (r.askTarget as AiAskTarget)
@@ -710,15 +718,35 @@ export function aiReady(s: AiSettings): boolean {
   return s.enabled && activeEndpoint(s) !== null;
 }
 
-/** Build the backend chat request from settings + conversation, or null when not ready. */
-export function buildChatRequest(
+/**
+ * The endpoint inline completion uses: the one chosen for that role, else the
+ * active chat endpoint. Unlike {@link activeEndpoint} it does not require the
+ * chat to be configured — a fast local model can serve suggestions while the
+ * chat has no endpoint at all. The master switch is checked by
+ * {@link completionReady}.
+ */
+export function completionEndpoint(s: AiSettings): AiEndpoint | null {
+  const chosen = s.inlineCompleteEndpointId
+    ? (s.endpoints.find((e) => e.id === s.inlineCompleteEndpointId) ?? null)
+    : null;
+  return chosen ?? activeEndpoint(s);
+}
+
+/** Whether an inline completion can be sent at all (enabled + a usable endpoint). */
+export function completionReady(s: AiSettings): boolean {
+  const ep = completionEndpoint(s);
+  return s.enabled && ep !== null && ep.model.trim() !== "";
+}
+
+/** Build the backend chat request for one endpoint, or null when it has no model. */
+function requestForEndpoint(
+  ep: AiEndpoint,
   s: AiSettings,
   streamId: string,
   messages: AiChatMessage[],
   system?: string,
 ): AiChatRequest | null {
-  const ep = activeEndpoint(s);
-  if (!ep) return null;
+  if (!ep.model.trim()) return null;
   // The endpoint's base prompt is a model-wide preamble; the kind-specific prompt
   // (chat/runbook/…) appends to it.
   const base = (ep.basePrompt ?? "").trim();
@@ -741,4 +769,34 @@ export function buildChatRequest(
     params: parseParams(ep.params) ?? undefined,
     timeoutSecs: ep.timeoutSec ?? DEFAULT_AI_TIMEOUT_SEC,
   };
+}
+
+/** Build the backend chat request from settings + conversation, or null when not ready. */
+export function buildChatRequest(
+  s: AiSettings,
+  streamId: string,
+  messages: AiChatMessage[],
+  system?: string,
+): AiChatRequest | null {
+  const ep = activeEndpoint(s);
+  if (!ep) return null;
+  return requestForEndpoint(ep, s, streamId, messages, system);
+}
+
+/**
+ * Build a chat request for a specific endpoint — the inline completion's own
+ * choice. `null` for the endpoint id means the active chat one; a chosen
+ * endpoint with no model yields null, like the active one would.
+ */
+export function buildChatRequestFor(
+  s: AiSettings,
+  endpointId: string | null,
+  streamId: string,
+  messages: AiChatMessage[],
+  system?: string,
+): AiChatRequest | null {
+  const ep = endpointId
+    ? (s.endpoints.find((e) => e.id === endpointId) ?? null)
+    : activeEndpoint(s);
+  return ep ? requestForEndpoint(ep, s, streamId, messages, system) : null;
 }
