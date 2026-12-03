@@ -42,7 +42,7 @@ export function historySuggestion(commands: readonly string[], typed: string): s
 }
 
 /** Whether a line is worth completing at all. */
-export function completionEligible(line: string, minChars = 3): boolean {
+export function completionEligible(line: string, minChars = 2): boolean {
   const typed = line.trim();
   return typed.length >= minChars && !/[\r\n]/.test(line) && line.length <= 500;
 }

@@ -49,6 +49,7 @@
   } from "./autocomplete";
   import {
     COMPLETION_TAIL_LINES,
+    COMPLETION_MIN_CHARS,
     completionCacheKey,
     completionConsentKey,
     declineCompletionConsent,
@@ -517,6 +518,13 @@
           autoCompleteHistory = [];
         }
       })();
+      // A slow or stuck history read (an SSH host that is slow to answer) must
+      // not hold the AI suggestion hostage: after a short wait the refresh goes
+      // on with what it has, and the read fills the cache when it lands.
+      autoCompleteHistoryPromise = Promise.race([
+        autoCompleteHistoryPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
     }
     return autoCompleteHistoryPromise;
   }
@@ -526,7 +534,10 @@
     if (!autoCompleteOn || !connected) return;
     if (search.open || history.open || structured) return clearGhost();
     if (!term || term.hasSelection()) return clearGhost();
-    if (document.activeElement !== term.textarea) return clearGhost();
+    const focused =
+      document.activeElement === term.textarea ||
+      !!term.element?.contains(document.activeElement);
+    if (!focused) return clearGhost();
     const state = promptLineState();
     if (!state || !state.atEnd || !state.clean) return clearGhost();
     if (!completionEligible(state.typed)) return clearGhost();
@@ -542,6 +553,7 @@
     );
     if (hist) return showGhost({ text: hist, source: "history" });
     if (!aiCompleteAllowed) return clearGhost();
+    if (now.typed.trim().length < COMPLETION_MIN_CHARS) return clearGhost();
     if (!lineSafeForCompletion(now.typed)) return clearGhost();
     if (!hasCompletionConsent(completionConsent)) {
       if (!isCompletionDeclined(completionConsent)) {
@@ -1344,8 +1356,10 @@
       }
       replaying = false;
       live = true;
+      connected = true;
       onadopted?.();
       if (focusOnConnect) term.focus();
+      if (autoCompleteOn) void ensureAutoCompleteHistory();
     } else if (waiting) {
       return;
     } else if (!(await connect())) {

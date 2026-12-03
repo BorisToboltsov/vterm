@@ -32,8 +32,8 @@ describe("historySuggestion", () => {
 
 describe("completionEligible", () => {
   it("requires a few typed characters and a single line", () => {
-    expect(completionEligible("gi")).toBe(false);
-    expect(completionEligible("git")).toBe(true);
+    expect(completionEligible("g")).toBe(false);
+    expect(completionEligible("gi")).toBe(true);
     expect(completionEligible("git\nstatus")).toBe(false);
     expect(completionEligible("x".repeat(501))).toBe(false);
   });
