@@ -413,9 +413,14 @@
     const line = buf.getLine(buf.baseY + buf.cursorY);
     if (!line) return null;
     const full = line.translateToString(false);
-    const after = full.slice(buf.cursorX);
+    const before = full.slice(0, buf.cursorX);
     const peek = capture.peek();
-    return { typed: peek.line, atEnd: after.length === 0, clean: !peek.dirty };
+    // A right prompt (zsh RPROMPT, p10k) paints text after the cursor; what
+    // matters is that the *typed* text ends at the cursor, not that the row does.
+    // The same check lets a line that was only navigated (End, arrows back to the
+    // end) still complete: the capture's text matches what the shell shows.
+    const atEnd = peek.line.length > 0 && before.endsWith(peek.line);
+    return { typed: peek.line, atEnd, clean: !peek.dirty || atEnd };
   }
 
   /** `?` at an empty, untouched prompt — the quick-ask leader. The prompt itself

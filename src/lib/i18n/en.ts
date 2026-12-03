@@ -1606,6 +1606,7 @@ export const en = {
   "settings.aiInlineHistory": "History only",
   "settings.aiInlineAi": "AI only",
   "settings.aiInlineBoth": "History + AI",
+  "settings.aiInlineNeedsAi": "AI suggestions need the assistant enabled and an endpoint chosen above.",
   "settings.aiInlineContext": "What the AI may see",
   "settings.aiInlineContextLine": "Typed line only",
   "settings.aiInlineContextTail": "Line + last {count} lines",

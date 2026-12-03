@@ -17,6 +17,7 @@
     HISTORY_CHAR_CAP_RANGE,
     defaultPrompt,
     resolvePromptContent,
+    aiReady,
     AI_PROMPT_KINDS,
     type AiProvider,
     type AiPromptKind,
@@ -651,6 +652,11 @@
     <option value="ai">{t("settings.aiInlineAi")}</option>
     <option value="both">{t("settings.aiInlineBoth")}</option>
   </select>
+  {#if (settings.ai.inlineComplete === "ai" || settings.ai.inlineComplete === "both") && !aiReady(settings.ai)}
+    <p class="mt-1 text-caption text-warn" data-testid="ai-inline-needs-ai">
+      {t("settings.aiInlineNeedsAi")}
+    </p>
+  {/if}
 </label>
 <label class="mt-1 block text-xs text-muted">
   <span class="flex items-center gap-1">{t("settings.aiInlineContext")}</span>

@@ -1596,6 +1596,7 @@ export const ru: Record<MessageKey, string> = {
   "settings.aiInlineHistory": "Только история",
   "settings.aiInlineAi": "Только ИИ",
   "settings.aiInlineBoth": "История + ИИ",
+  "settings.aiInlineNeedsAi": "Для ИИ-подсказок включите ИИ-ассистента и выберите эндпоинт выше.",
   "settings.aiInlineContext": "Что может видеть ИИ",
   "settings.aiInlineContextLine": "Только набранная строка",
   "settings.aiInlineContextTail": "Строка + последние {count} строк",
