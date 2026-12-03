@@ -121,6 +121,8 @@ export function splitTarget(raw: string): string {
 
 /** Options threaded through the renderer. */
 export interface MarkdownOptions {
+  /** Add numeric source-line ranges to rendered blocks for the editor's scroll sync. */
+  sourceLines?: boolean;
   /**
    * Resolved images, keyed by the raw markdown target. A target that is absent —
    * which is every target for callers that pass nothing — renders as a
@@ -268,6 +270,8 @@ export function renderMarkdown(md: string, opts?: MarkdownOptions): string {
   // Track emitted heading ids so repeated headings get unique anchors (`git`,
   // `git-2`) — a duplicate id is invalid HTML and would jump to the wrong section.
   const usedIds = new Set<string>();
+  const source = (start: number, end = start) =>
+    opts?.sourceLines ? ` data-md-start="${start}" data-md-end="${Math.max(start, end)}"` : "";
   const closeList = () => {
     if (inList) {
       html.push("</ul>");
@@ -302,11 +306,12 @@ export function renderMarkdown(md: string, opts?: MarkdownOptions): string {
     // Fenced code block.
     if (/^```/.test(line)) {
       closeList();
+      const start = i + 1;
       const buf: string[] = [];
       i++;
       while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
       i++; // skip closing fence
-      html.push(`<pre><code>${escapeHtml(buf.join("\n"))}</code></pre>`);
+      html.push(`<pre${source(start, Math.min(i, lines.length))}><code>${escapeHtml(buf.join("\n"))}</code></pre>`);
       continue;
     }
 
@@ -322,14 +327,14 @@ export function renderMarkdown(md: string, opts?: MarkdownOptions): string {
         usedIds.add(id);
         attr = ` id="${id}"`;
       }
-      html.push(`<h${level}${attr}>${inline(heading[2], opts)}</h${level}>`);
+      html.push(`<h${level}${attr}${source(i + 1)}>${inline(heading[2], opts)}</h${level}>`);
       i++;
       continue;
     }
 
     if (HR.test(line)) {
       closeList();
-      html.push("<hr>");
+      html.push(`<hr${source(i + 1)}>`);
       i++;
       continue;
     }
@@ -337,9 +342,10 @@ export function renderMarkdown(md: string, opts?: MarkdownOptions): string {
     // Blockquote — collapse consecutive `>` lines into one quote.
     if (QUOTE.test(line)) {
       closeList();
+      const start = i + 1;
       const buf: string[] = [];
       while (i < lines.length && QUOTE.test(lines[i])) buf.push(lines[i++].replace(QUOTE, ""));
-      html.push(`<blockquote>${inline(buf.join(" "), opts)}</blockquote>`);
+      html.push(`<blockquote${source(start, i)}>${inline(buf.join(" "), opts)}</blockquote>`);
       continue;
     }
 
@@ -351,11 +357,12 @@ export function renderMarkdown(md: string, opts?: MarkdownOptions): string {
       /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1])
     ) {
       closeList();
+      const start = i + 1;
       const headers = parseRow(line);
       i += 2; // skip header + separator
       const rows: string[][] = [];
       while (i < lines.length && lines[i].includes("|")) rows.push(parseRow(lines[i++]));
-      let t = "<table><thead><tr>";
+      let t = `<table${source(start, i)}><thead><tr>`;
       for (const h of headers) t += `<th>${inline(h, opts)}</th>`;
       t += "</tr></thead><tbody>";
       for (const r of rows) {
@@ -373,7 +380,7 @@ export function renderMarkdown(md: string, opts?: MarkdownOptions): string {
         html.push("<ul>");
         inList = true;
       }
-      html.push(`<li>${inline(li[1], opts)}</li>`);
+      html.push(`<li${source(i + 1)}>${inline(li[1], opts)}</li>`);
       i++;
       continue;
     }
@@ -386,10 +393,11 @@ export function renderMarkdown(md: string, opts?: MarkdownOptions): string {
 
     // Paragraph — gather consecutive plain lines.
     closeList();
+    const start = i + 1;
     const buf: string[] = [line];
     i++;
     while (i < lines.length && !isBlockStart(lines[i], htmlOn)) buf.push(lines[i++]);
-    html.push(`<p>${inline(buf.join(" "), opts)}</p>`);
+    html.push(`<p${source(start, i)}>${inline(buf.join(" "), opts)}</p>`);
   }
 
   closeList();

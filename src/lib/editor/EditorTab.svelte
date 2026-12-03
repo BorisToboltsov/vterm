@@ -19,7 +19,7 @@
 
 <script lang="ts">
   import { swallow, swallowed } from "../api/diag";
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { tooltip } from "../actions/tooltip";
   import { EditorState, Compartment, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
   import { unifiedMergeView } from "@codemirror/merge";
@@ -52,6 +52,7 @@
   import { activeTerminalTheme, settings } from "../settings/settings.svelte";
   import { setEditorContent, type EditorDoc } from "../stores/workspaces.svelte";
   import { collectImages, renderMarkdown } from "../markdown/markdown";
+  import { previewTopLine, scrollPreviewToLine } from "./markdownscroll";
   import { mdLinks } from "../actions/mdlinks";
   import { classifyImage, dataUrl, MAX_IMAGES, MAX_IMAGE_BYTES } from "../markdown/mdimage";
   import { parseStaticBadge } from "../markdown/badge";
@@ -656,6 +657,34 @@
   // (set once in onMount). `lang.kind` never changes for a mounted editor.
   const isMarkdown = $derived(doc.lang.kind === "markdown");
   let preview = $state(false);
+  let previewPane = $state<HTMLDivElement | undefined>();
+  let previewSwitch = 0;
+  let markdownLine = 1;
+
+  function codeTopLine(): number {
+    if (!view) return 1;
+    const pos = view.posAtCoords({
+      x: view.contentDOM.getBoundingClientRect().left + 4,
+      y: view.scrollDOM.getBoundingClientRect().top + 2,
+    }) ?? view.viewport.from;
+    return view.state.doc.lineAt(pos).number;
+  }
+
+  async function switchMarkdown(toPreview: boolean) {
+    if (preview === toPreview) return;
+    const line = toPreview ? codeTopLine() : previewPane ? previewTopLine(previewPane) : markdownLine;
+    markdownLine = line;
+    const switchId = ++previewSwitch;
+    preview = toPreview;
+    await tick();
+    if (switchId !== previewSwitch) return;
+    if (toPreview) {
+      if (previewPane) scrollPreviewToLine(previewPane, line);
+    } else if (view) {
+      const target = view.state.doc.line(Math.min(line, view.state.doc.lines)).from;
+      view.dispatch({ effects: EditorView.scrollIntoView(target, { y: "start" }) });
+    }
+  }
 
   // Inline images for the preview (Phase 44.4), keyed by their raw markdown
   // target. Filled asynchronously by `loadPreviewImages`; a target that is absent
@@ -677,7 +706,7 @@
   // `<div align="center">`, `<sub>`, tables… render instead of showing as text.
   // Only this preview opts in — LLM/notes markdown stays fully escaped.
   const previewHtml = $derived(
-    isMarkdown && preview ? renderMarkdown(doc.content, { images: mdImages, html: true }) : "",
+    isMarkdown && preview ? renderMarkdown(doc.content, { images: mdImages, html: true, sourceLines: true }) : "",
   );
 
   /**
@@ -1173,7 +1202,7 @@
               : 'bg-edge text-text'}"
             aria-pressed={!preview}
             use:tooltip={t("editor.viewCode")}
-            onclick={() => (preview = false)}
+            onclick={() => void switchMarkdown(false)}
           >
             <Icon name="code" size={13} />
             {t("editor.viewCode")}
@@ -1185,7 +1214,7 @@
               : 'text-muted hover:text-accent'}"
             aria-pressed={preview}
             use:tooltip={t("editor.viewPreview")}
-            onclick={() => (preview = true)}
+            onclick={() => void switchMarkdown(true)}
           >
             <Icon name="eye" size={13} />
             {t("editor.viewPreview")}
@@ -1476,7 +1505,7 @@
   </div>
   {#if isMarkdown && preview}
     <!-- Preview of a file opened over SFTP/locally — untrusted; see markdown.ts. -->
-    <div class="markdown-preview min-h-0 flex-1 overflow-auto px-4 py-3 text-sm" use:mdLinks>
+    <div bind:this={previewPane} class="markdown-preview min-h-0 flex-1 overflow-auto px-4 py-3 text-sm" use:mdLinks>
       {@html previewHtml}
       {#if mdHasRemote}
         <!-- Say why the badges are grey boxes; see mdimage.ts for the reasoning. -->
