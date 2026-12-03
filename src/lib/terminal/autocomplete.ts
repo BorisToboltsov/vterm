@@ -106,3 +106,25 @@ export function isAcceptSuggestionKey(e: {
     chordLetter(e) === "f"
   );
 }
+
+/**
+ * Ctrl+Shift+Space — ask the AI for a completion even when a history suggestion
+ * is on screen. Plain Ctrl+Space belongs to the shell (emacs set-mark); the Shift
+ * form is the app's, and it works whether or not a ghost is visible.
+ */
+export function isRequestAiKey(e: {
+  key: string;
+  code?: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+}): boolean {
+  return (
+    e.ctrlKey &&
+    e.shiftKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    (e.code === "Space" || e.key === " " || e.key === "Spacebar")
+  );
+}

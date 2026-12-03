@@ -43,6 +43,7 @@
     completionEligible,
     historySuggestion,
     isAcceptSuggestionKey,
+    isRequestAiKey,
     normalizeCompletion,
     truncateGhost,
     type Suggestion,
@@ -383,6 +384,10 @@
   let completionTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshGen = 0;
   let completionFailureNotified = false;
+  /** The user asked for the AI (Ctrl+Shift+Space): skip history until the line
+   *  changes, so a history match cannot overwrite the AI answer. */
+  let preferAi = false;
+  let completionPending = $state(false);
   let inlineConsent = $state<{ line: string; tail: string } | null>(null);
   /** The shell's history file, loaded once per session and merged with the live
    *  capture on every lookup. */
@@ -435,6 +440,8 @@
 
   function clearGhost() {
     refreshGen++;
+    preferAi = false;
+    completionPending = false;
     completionHandle?.cancel();
     completionHandle = undefined;
     if (completionTimer) clearTimeout(completionTimer);
@@ -557,11 +564,16 @@
     if (gen !== refreshGen) return;
     const now = promptLineState();
     if (!now || !now.atEnd || !now.clean || now.typed !== state.typed) return clearGhost();
-    const hist = historySuggestion(
-      mergeCommands(capturedCommands, autoCompleteHistory),
-      now.typed,
-    );
-    if (hist) return showGhost({ text: hist, source: "history" });
+    if (!preferAi) {
+      const hist = historySuggestion(
+        mergeCommands(capturedCommands, autoCompleteHistory),
+        now.typed,
+      );
+      if (hist) return showGhost({ text: hist, source: "history" });
+    }
+    // The explicit AI request is already in flight; an output event must not
+    // cancel and restart it.
+    if (preferAi && completionPending) return;
     if (!aiCompleteAllowed) return clearGhost();
     if (now.typed.trim().length < COMPLETION_MIN_CHARS) return clearGhost();
     if (!lineSafeForCompletion(now.typed)) return clearGhost();
@@ -573,10 +585,52 @@
             ? bufferText(COMPLETION_TAIL_LINES)
             : "",
         };
+        // While the consent is open, do not let a history match replace the
+        // answer the user is about to allow.
+        clearGhost();
+        preferAi = true;
+        return;
       }
       return clearGhost();
     }
     await startAiCompletion(now.typed);
+  }
+
+  /** The explicit "ask the AI" chord: history is skipped for this line, so a
+   *  history match cannot hide the answer the user asked for. */
+  function requestAiGhost() {
+    if (!aiCompleteAllowed) {
+      notifyInfo(t("ai.inline.aiOff"), { source: "ai", sessionId });
+      return;
+    }
+    const state = promptLineState();
+    if (!state || !state.atEnd || !state.clean || !completionEligible(state.typed)) {
+      clearGhost();
+      notifyInfo(t("ai.inline.empty"), { source: "ai", sessionId });
+      return;
+    }
+    if (!lineSafeForCompletion(state.typed)) {
+      notifyInfo(t("ai.inline.secretLine"), { source: "ai", sessionId });
+      return;
+    }
+    if (!hasCompletionConsent(completionConsent)) {
+      if (!isCompletionDeclined(completionConsent)) {
+        inlineConsent = {
+          line: state.typed,
+          tail: settings.ai.inlineCompleteContext === "line+tail"
+            ? bufferText(COMPLETION_TAIL_LINES)
+            : "",
+        };
+        clearGhost();
+        preferAi = true;
+      } else {
+        notifyInfo(t("ai.inline.declined"), { source: "ai", sessionId });
+      }
+      return;
+    }
+    clearGhost();
+    preferAi = true;
+    void startAiCompletion(state.typed);
   }
 
   async function startAiCompletion(line: string) {
@@ -594,13 +648,18 @@
     };
     const key = completionCacheKey(input);
     const cached = completionCache.get(key);
-    if (cached) return showGhost({ text: cached, source: "ai" });
+    if (cached) {
+      completionPending = false;
+      return showGhost({ text: cached, source: "ai" });
+    }
 
+    completionPending = true;
     const handle = startCompletion(input);
     completionHandle = handle;
     const raw = await handle.promise;
     if (completionHandle !== handle) return;
     completionHandle = undefined;
+    completionPending = false;
     const suffix = raw ? normalizeCompletion(raw, line) : null;
     if (!suffix) {
       // A cancelled request resolves null too, but then the handle is no longer
@@ -630,6 +689,7 @@
   function cancelInlineConsent() {
     declineCompletionConsent(completionConsent);
     inlineConsent = null;
+    preferAi = false;
     notifyInfo(t("ai.inline.declined"), { source: "ai", sessionId });
   }
 
@@ -1223,6 +1283,13 @@
     // Plain Ctrl+C is left untouched so it still sends SIGINT.
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
+      // Ctrl+Shift+Space — ask the AI for this line even when a history
+      // suggestion is on screen. Works with or without a ghost.
+      if (isRequestAiKey(e)) {
+        e.preventDefault();
+        requestAiGhost();
+        return false;
+      }
       // A ghost suggestion owns → / End / Ctrl+F and Esc. Any other key dismisses
       // it and goes on to the shell — Enter included, so a suggestion is never
       // run by reflex.
@@ -1640,6 +1707,30 @@
       term?.focus();
     }}
   />
+  <!-- What the ghost text is and how to take it: a small line over the bottom of
+       the terminal, visible only while a suggestion is up or the AI is asked. -->
+  {#if completionPending || ghost}
+    <div
+      class="pointer-events-none absolute inset-x-3 bottom-1 z-10 flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded bg-panel-alt/90 px-1.5 py-0.5 text-meta text-muted shadow-sm"
+      data-testid="ai-inline-hint"
+    >
+      {#if completionPending}
+        <span class="flex items-center gap-1 text-accent">
+          <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-accent"></span>
+          {t("ai.inline.thinking")}
+        </span>
+      {:else if ghost}
+        <span><span class="text-accent">→</span> {t("ai.inline.hintAccept")}</span>
+        <span><span class="text-accent">Esc</span> {t("ai.inline.hintDismiss")}</span>
+        {#if ghost.source === "history"}
+          <span><span class="text-accent">Ctrl+Shift+Space</span> {t("ai.inline.hintAi")}</span>
+        {/if}
+        <span class="ml-auto">
+          {ghost.source === "history" ? t("ai.inline.sourceHistory") : t("ai.inline.sourceAi")}
+        </span>
+      {/if}
+    </div>
+  {/if}
   <!-- Structured JSON log view (Phase 10). The Raw ↔ Table switch lives in the
        session bar above the terminal (+page.svelte), not floating over it. -->
   {#if structured}

@@ -3,6 +3,7 @@ import {
   completionEligible,
   historySuggestion,
   isAcceptSuggestionKey,
+  isRequestAiKey,
   normalizeCompletion,
   truncateGhost,
 } from "./autocomplete";
@@ -95,5 +96,33 @@ describe("isAcceptSuggestionKey", () => {
     expect(isAcceptSuggestionKey(key("Enter"))).toBe(false);
     expect(isAcceptSuggestionKey(key("Tab"))).toBe(false);
     expect(isAcceptSuggestionKey(key("f", { ctrlKey: true, shiftKey: true }))).toBe(false);
+  });
+});
+
+describe("isRequestAiKey", () => {
+  const key = (
+    code: string,
+    extra: Partial<{ ctrlKey: boolean; shiftKey: boolean; metaKey: boolean }> = {},
+    keyName = " ",
+  ) => ({
+    key: keyName,
+    code,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...extra,
+  });
+
+  it("accepts Ctrl+Shift+Space", () => {
+    expect(isRequestAiKey(key("Space", { ctrlKey: true, shiftKey: true }))).toBe(true);
+  });
+
+  it("leaves plain Ctrl+Space and the other modifiers to the shell", () => {
+    expect(isRequestAiKey(key("Space", { ctrlKey: true }))).toBe(false);
+    expect(isRequestAiKey(key("Space", { ctrlKey: true, shiftKey: true, metaKey: true }))).toBe(
+      false,
+    );
+    expect(isRequestAiKey(key("KeyA", { ctrlKey: true, shiftKey: true }, "A"))).toBe(false);
   });
 });

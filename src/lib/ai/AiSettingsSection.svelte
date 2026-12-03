@@ -657,6 +657,7 @@
       {t("settings.aiInlineNeedsAi")}
     </p>
   {/if}
+  <p class="mt-1 text-caption text-muted">{t("settings.aiInlineShortcut")}</p>
 </label>
 <label class="mt-1 block text-xs text-muted">
   <span class="flex items-center gap-1">{t("settings.aiInlineContext")}</span>
