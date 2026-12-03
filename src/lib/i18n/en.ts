@@ -1545,6 +1545,7 @@ export const en = {
   "ai.consent.inlineNote": "A suggestion only completes the line. The command does not run until you press Enter.",
   "ai.consent.inlineSession": "This consent lasts until the tab is closed.",
   "ai.inline.declined": "AI suggestions are off for this session. Reopen the tab to be asked again.",
+  "ai.inline.failed": "Could not get an AI suggestion. Check the assistant's endpoint.",
   "ai.attach.selection": "Terminal selection",
   "ai.attach.container": "Container",
   "ai.attach.pod": "Pod",

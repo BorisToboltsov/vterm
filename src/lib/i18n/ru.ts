@@ -1535,6 +1535,7 @@ export const ru: Record<MessageKey, string> = {
   "ai.consent.inlineNote": "Подсказка только дополняет строку. Команда не выполняется, пока вы не нажмёте Enter.",
   "ai.consent.inlineSession": "Согласие действует до закрытия вкладки.",
   "ai.inline.declined": "ИИ-подсказки отключены до конца сессии. Переоткройте вкладку, чтобы спросить снова.",
+  "ai.inline.failed": "Не удалось получить ИИ-подсказку. Проверьте эндпоинт ассистента.",
   "ai.attach.selection": "Выделение",
   "ai.attach.container": "Контейнер",
   "ai.attach.pod": "Под",

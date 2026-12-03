@@ -382,6 +382,7 @@
   let completionHandle: CompletionHandle | undefined;
   let completionTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshGen = 0;
+  let completionFailureNotified = false;
   let inlineConsent = $state<{ line: string; tail: string } | null>(null);
   /** The shell's history file, loaded once per session and merged with the live
    *  capture on every lookup. */
@@ -601,7 +602,15 @@
     if (completionHandle !== handle) return;
     completionHandle = undefined;
     const suffix = raw ? normalizeCompletion(raw, line) : null;
-    if (!suffix) return;
+    if (!suffix) {
+      // A cancelled request resolves null too, but then the handle is no longer
+      // ours; here the request really ended without an answer.
+      if (!raw && !completionFailureNotified) {
+        completionFailureNotified = true;
+        notifyInfo(t("ai.inline.failed"), { source: "ai", sessionId });
+      }
+      return;
+    }
     const now = promptLineState();
     if (!now?.atEnd || !now.clean || now.typed !== line) return;
     if (completionCache.size >= COMPLETION_CACHE_MAX) {
