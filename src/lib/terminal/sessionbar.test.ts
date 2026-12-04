@@ -83,7 +83,10 @@ describe("tools in a narrow strip (v1.35)", () => {
   const S = SESSION_TOOL_SIZES;
 
   it("measures the row the tools take", () => {
-    expect(sessionToolsWidth(all)).toBe(S.pad + 4 * S.icon + S.toggle + 4 * S.gap);
+    expect(sessionToolsWidth(all)).toBe(S.pad + S.aiMenu + 2 * S.icon + S.toggle + 3 * S.gap);
+    expect(sessionToolsWidth({ ...none, askAi: true, completeAi: true })).toBe(S.pad + S.aiMenu);
+    expect(sessionToolsWidth({ ...none, askAi: true })).toBe(S.pad + S.aiMenu);
+    expect(sessionToolsWidth({ ...none, completeAi: true })).toBe(S.pad + S.aiMenu);
     expect(sessionToolsWidth({ search: false, viewToggle: false, clear: true, askAi: false, completeAi: false })).toBe(S.pad + S.icon);
     expect(sessionToolsWidth({ search: false, viewToggle: false, clear: false, askAi: false, completeAi: false })).toBe(0);
   });

@@ -3000,28 +3000,42 @@
    * — the terminal too — goes into a zone of its own beside or below the one it
    * is in, or into the next zone; the zones join back into one.
    */
-  /** The terminal's tools as a menu, for a strip that has no room for them (v1.35). */
-  function openSessionToolsMenu(e: MouseEvent, tab: Tab, bar: ReturnType<typeof sessionBarParts>) {
-    const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  function sessionAiActions(tab: Tab, bar: ReturnType<typeof sessionBarParts>): MenuItem[] {
     const sid = tab.sessionId;
-    const structured = !!termStructured[sid];
     const items: MenuItem[] = [];
     if (bar.askAi) {
-      const hasSel = (termSelection[sid] ?? 0) > 0;
       items.push({
         icon: "aiMark",
-        label: hasSel ? t("sessionBar.askAi") : t("sessionBar.askAiNoSelection"),
-        disabled: !hasSel,
-        onSelect: () => explainWithAi(sid, termRefs[sid]?.selectionText?.() ?? ""),
+        label: t("sessionBar.askAiOverlay"),
+        onSelect: () => {
+          const selection = termRefs[sid]?.selectionText?.()?.trim() ?? "";
+          openQuickAsk(sid, selection ? { source: "selection", context: selection } : undefined);
+        },
       });
     }
     if (bar.completeAi) {
       items.push({
         icon: "bulb",
         label: t("ai.inline.requestCompletion"),
+        hint: t("ai.inline.requestShortcut"),
         onSelect: () => termRefs[sid]?.requestAiCompletion?.(),
       });
     }
+    return items;
+  }
+
+  function openSessionAiMenu(e: MouseEvent, tab: Tab, bar: ReturnType<typeof sessionBarParts>) {
+    const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    tabCtxMenu = { x: box.left, y: box.bottom + 2, items: sessionAiActions(tab, bar) };
+  }
+
+  /** The terminal's tools as a menu, for a strip that has no room for them (v1.35). */
+  function openSessionToolsMenu(e: MouseEvent, tab: Tab, bar: ReturnType<typeof sessionBarParts>) {
+    const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const sid = tab.sessionId;
+    const structured = !!termStructured[sid];
+    const items: MenuItem[] = [];
+    items.push(...sessionAiActions(tab, bar));
     if (bar.clear) items.push({ icon: "trash", label: t("sessionBar.clear"), onSelect: () => termRefs[sid]?.clear?.() });
     if (bar.search) items.push({ icon: "search", label: t("search.open"), onSelect: () => termRefs[sid]?.find?.() });
     if (bar.viewToggle) {
@@ -3310,43 +3324,24 @@
      the pane shows and `paneId` the pane (both null for the single strip). The top line marks the tab in
      focus only — the one the docks and the status bar follow (tabstrip.ts); the
      tab another pane shows is lit without it. -->
-<!-- The terminal's tools: ask the assistant about the selection, complete a
-     command, clear, search, Raw/Table. They stand at the right end of the row above the
+<!-- The terminal's tools: one AI menu for asking and completing a command,
+     clear, search, Raw/Table. They stand at the right end of the row above the
      terminal — its own bar, or, while the connection has files open, the strip
      of the zone that shows it. Which of them there are — sessionbar.ts. -->
 {#snippet sessionTools(tab: Tab, bar: ReturnType<typeof sessionBarParts>)}
   {#if bar.search || bar.viewToggle || bar.clear || bar.askAi || bar.completeAi}
     <div class="flex shrink-0 items-center gap-1 px-1.5 py-0.5">
-      {#if bar.askAi}
-        {@const hasSel = (termSelection[tab.sessionId] ?? 0) > 0}
-        {@const overlayAsk = quickAskForced}
+      {#if bar.askAi || bar.completeAi}
         <button
-          class="flex items-center rounded p-1 text-muted enabled:hover:bg-edge enabled:hover:text-text disabled:opacity-40"
-          data-testid="session-bar-ask-ai"
-          disabled={!overlayAsk && !hasSel}
-          use:tooltip={overlayAsk
-            ? t("sessionBar.askAiOverlay")
-            : hasSel
-              ? t("sessionBar.askAi")
-              : t("sessionBar.askAiNoSelection")}
-          aria-label={t("sessionBar.askAi")}
-          onclick={() =>
-            overlayAsk
-              ? openQuickAsk(tab.sessionId)
-              : explainWithAi(tab.sessionId, termRefs[tab.sessionId]?.selectionText?.() ?? "")}
+          class="flex items-center gap-0.5 rounded p-1 text-muted hover:bg-edge hover:text-text"
+          data-testid="session-bar-ai"
+          use:tooltip={t("sessionBar.aiActions")}
+          aria-label={t("sessionBar.aiActions")}
+          aria-haspopup="menu"
+          onclick={(e) => openSessionAiMenu(e, tab, bar)}
         >
           <Icon name="aiMark" size={14} />
-        </button>
-      {/if}
-      {#if bar.completeAi}
-        <button
-          class="flex items-center rounded p-1 text-muted hover:bg-edge hover:text-text"
-          data-testid="session-bar-complete-ai"
-          use:tooltip={t("ai.inline.requestCompletion")}
-          aria-label={t("ai.inline.requestCompletion")}
-          onclick={() => termRefs[tab.sessionId]?.requestAiCompletion?.()}
-        >
-          <Icon name="bulb" size={14} />
+          <Icon name="chevronDown" size={9} />
         </button>
       {/if}
       {#if bar.clear}

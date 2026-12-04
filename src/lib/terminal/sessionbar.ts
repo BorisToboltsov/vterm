@@ -1,5 +1,5 @@
 // The session bar over a terminal: its tools — full-buffer search, Raw ↔ Table,
-// clear, ask the assistant about the selection, complete a command. It replaced
+// clear, one AI menu for asking and completing a command. It replaced
 // the Raw/Table switch
 // that floated over the top-right of the terminal — there it covered the first
 // row of full-screen programs (nano's title line, htop's header). While the
@@ -55,19 +55,21 @@ export function showSessionBar(p: SessionBarParts): boolean {
 
 /**
  * Sizes of the tools, px at 100 % — what the classes of the strip come to: an
- * icon button (`p-1` around a 14 px icon), the Raw/Table switch, the gap
+ * icon button (`p-1` around a 14 px icon), the AI button (14 px mark, 9 px
+ * chevron, 2 px gap and 8 px padding), the Raw/Table switch, the gap
  * between them and the row's own padding (`px-1.5`), and the room the views of
  * the strip keep before the tools give way (v1.35): two tabs' worth.
  */
-export const SESSION_TOOL_SIZES = { icon: 22, toggle: 92, gap: 4, pad: 12, views: 160 } as const;
+export const SESSION_TOOL_SIZES = { icon: 22, aiMenu: 33, toggle: 92, gap: 4, pad: 12, views: 160 } as const;
 
 /** How wide the tools stand in a row. */
 export function sessionToolsWidth(p: SessionBarParts): number {
-  const icons = [p.askAi, p.completeAi, p.clear, p.search].filter(Boolean).length;
-  const parts = icons + (p.viewToggle ? 1 : 0);
+  const aiMenu = p.askAi || p.completeAi;
+  const icons = [p.clear, p.search].filter(Boolean).length;
+  const parts = icons + (aiMenu ? 1 : 0) + (p.viewToggle ? 1 : 0);
   if (parts === 0) return 0;
   const S = SESSION_TOOL_SIZES;
-  return S.pad + icons * S.icon + (p.viewToggle ? S.toggle : 0) + (parts - 1) * S.gap;
+  return S.pad + icons * S.icon + (aiMenu ? S.aiMenu : 0) + (p.viewToggle ? S.toggle : 0) + (parts - 1) * S.gap;
 }
 
 /**

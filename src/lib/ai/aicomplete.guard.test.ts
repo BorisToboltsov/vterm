@@ -70,12 +70,19 @@ describe("inline AI completion guard", () => {
     expect(script.includes("if (isRequestAiKey(e))")).toBe(true);
   });
 
-  it("keeps a clickable manual request in both terminal tool layouts", () => {
+  it("offers both AI actions through one toolbar button and the compact menu", () => {
     const terminal = read("lib/terminal/Terminal.svelte");
     const page = read("routes/+page.svelte");
+    const markup = page.slice(page.lastIndexOf("</script>"));
     expect(terminal.includes("export function requestAiCompletion()")).toBe(true);
-    expect(page.includes("termRefs[tab.sessionId]?.requestAiCompletion?.()")).toBe(true);
+    expect(markup.split('data-testid="session-bar-ai"').length - 1).toBe(1);
+    expect(markup.includes('data-testid="session-bar-ask-ai"')).toBe(false);
+    expect(markup.includes('data-testid="session-bar-complete-ai"')).toBe(false);
+    expect(page.includes("function sessionAiActions(")).toBe(true);
+    expect(markup.includes("onclick={(e) => openSessionAiMenu(e, tab, bar)}")).toBe(true);
+    expect(page.includes("openQuickAsk(sid, selection ? { source: \"selection\", context: selection } : undefined)")).toBe(true);
     expect(page.includes("termRefs[sid]?.requestAiCompletion?.()")).toBe(true);
+    expect(page.includes("items.push(...sessionAiActions(tab, bar))")).toBe(true);
   });
 
   it("keeps project facts behind a separate scope and checks SSH file identity", () => {
