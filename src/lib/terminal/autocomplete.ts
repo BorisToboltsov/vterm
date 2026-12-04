@@ -12,7 +12,7 @@
 import { chordLetter } from "../app/appshortcuts";
 
 /** Where a ghost suggestion came from — shown as a small badge. */
-export type SuggestionSource = "history" | "ai";
+export type SuggestionSource = "history" | "ai" | "files";
 
 /** A ghost suggestion: only the suffix that goes after the cursor. */
 export interface Suggestion {
@@ -50,6 +50,18 @@ export function completionEligible(line: string, minChars = 2): boolean {
 /** Time left before an automatic AI request after the latest input. */
 export function remainingAiDelay(lastInputAt: number, now: number, debounceMs: number): number {
   return Math.max(0, debounceMs - (now - lastInputAt));
+}
+
+/** Give a continuous typing burst time to finish before spending a model request. */
+export function adaptiveCompletionDelay(streak: number): number {
+  return streak >= 3 ? 750 : streak === 2 ? 550 : 350;
+}
+
+/** Keep using an answer while the user types along the same completion. */
+export function reusableAiSuffix(line: string, suffix: string, nextLine: string): string | null {
+  const full = line + suffix;
+  if (nextLine.length <= line.length || !full.startsWith(nextLine)) return null;
+  return nextLine.length < full.length ? full.slice(nextLine.length) : null;
 }
 
 /**

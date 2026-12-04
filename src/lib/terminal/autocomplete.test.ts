@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   completionEligible,
   completionOutcome,
+  adaptiveCompletionDelay,
+  reusableAiSuffix,
   historySuggestion,
   isAcceptSuggestionKey,
   isModifierOnlyKey,
@@ -48,6 +50,22 @@ describe("remainingAiDelay", () => {
     expect(remainingAiDelay(1000, 1030, 350)).toBe(320);
     expect(remainingAiDelay(1120, 1150, 350)).toBe(320);
     expect(remainingAiDelay(1120, 1470, 350)).toBe(0);
+  });
+});
+
+describe("adaptiveCompletionDelay", () => {
+  it("waits longer while the user is typing continuously", () => {
+    expect(adaptiveCompletionDelay(1)).toBe(350);
+    expect(adaptiveCompletionDelay(2)).toBeGreaterThan(350);
+    expect(adaptiveCompletionDelay(5)).toBeGreaterThan(adaptiveCompletionDelay(2));
+  });
+});
+
+describe("reusableAiSuffix", () => {
+  it("reuses the remaining suffix only while typing follows the previous answer", () => {
+    expect(reusableAiSuffix("git st", "atus --short", "git sta")).toBe("tus --short");
+    expect(reusableAiSuffix("git st", "atus --short", "git stop")).toBeNull();
+    expect(reusableAiSuffix("git st", "atus", "git status")).toBeNull();
   });
 });
 

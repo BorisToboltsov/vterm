@@ -75,6 +75,31 @@ describe("completionUserMessage", () => {
     expect(m).not.toContain("Recent terminal output");
     expect(m).toContain("Current input: git st");
   });
+
+  it("includes project facts only in a separately consented project scope", () => {
+    const project = { cwd: "/srv/app", markers: ["compose.yaml"], services: ["web"], scripts: [], paths: [] };
+    expect(completionUserMessage(input({ scope: "line", project }))).not.toContain("/srv/app");
+    const message = completionUserMessage(input({ scope: "line+project", project }));
+    expect(message).toContain("/srv/app");
+    expect(message).toContain("web");
+    expect(message).not.toContain("Recent terminal output");
+    expect(completionUserMessage(input({ scope: "line+tail+project", project }))).toContain("Recent terminal output");
+    expect(completionConsentKey("s1", "ep1", "line+project")).not.toBe(completionConsentKey("s1", "ep1", "line"));
+  });
+
+  it("uses the exact redacted preview as the request's user message", () => {
+    const requestInput = input({
+      scope: "line+tail+project",
+      tail: "TOKEN=secret123",
+      project: { cwd: "/srv/app", markers: ["compose.yaml"], services: ["web"], scripts: [], paths: [] },
+    });
+    const preview = completionUserMessage(requestInput);
+    const request = completionRequest(requestInput, "preview-check");
+    expect(request?.messages.at(-1)?.content).toBe(preview);
+    expect(preview).toContain("‹redacted›");
+    expect(preview).not.toContain("secret123");
+    expect(preview).toContain("/srv/app");
+  });
 });
 
 describe("completionRequest", () => {
@@ -142,6 +167,13 @@ describe("completionCacheKey", () => {
   it("ignores the tail in the line-only scope", () => {
     const a = completionCacheKey(input({ scope: "line" }));
     expect(completionCacheKey(input({ scope: "line", tail: "other" }))).toBe(a);
+  });
+
+  it("invalidates a project-scope result when project facts change", () => {
+    const project = { cwd: "/repo", markers: ["compose.yaml"], services: ["web"], scripts: [], paths: [] };
+    const a = completionCacheKey(input({ scope: "line+project", project }));
+    expect(completionCacheKey(input({ scope: "line+project", project: { ...project, services: ["api"] } }))).not.toBe(a);
+    expect(completionCacheKey(input({ scope: "line", project }))).toBe(completionCacheKey(input({ scope: "line" })));
   });
 
   it("changes with the endpoint chosen for completion", () => {

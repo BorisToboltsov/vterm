@@ -32,15 +32,15 @@ describe("inline AI completion guard", () => {
     const start = src.indexOf("async function refreshGhost()");
     const end = src.indexOf("function requestAiGhost()", start);
     const refresh = src.slice(start, end);
-    expect(refresh.includes("remainingAiDelay(lastInputAt, Date.now(), COMPLETION_DEBOUNCE_MS)")).toBe(true);
+    expect(refresh.includes("remainingAiDelay(lastInputAt, Date.now(), adaptiveCompletionDelay(typingStreak))")).toBe(true);
     expect(refresh.includes("aiAttemptedLine === now.typed")).toBe(true);
-    expect(refresh.indexOf("remainingAiDelay(")).toBeLessThan(refresh.indexOf("startAiCompletion(now.typed)"));
+    expect(refresh.indexOf("remainingAiDelay(")).toBeLessThan(refresh.indexOf("startAiCompletion(input)"));
   });
 
   it("shows an inline result when an explicit AI request has no completion", () => {
     const src = read("lib/terminal/Terminal.svelte");
     expect(src.includes('"ai.inline.noSuggestion"')).toBe(true);
-    expect(src.includes("completionPending || ghost || completionNotice")).toBe(true);
+    expect(src.includes("completionThinkingVisible || ghost || completionNotice")).toBe(true);
   });
 
   it("also reports empty automatic responses and suggestions that cannot be displayed", () => {
@@ -68,6 +68,27 @@ describe("inline AI completion guard", () => {
     const markup = src.slice(src.lastIndexOf("</script>"));
     expect(markup.includes("onclick={requestAiGhost}")).toBe(true);
     expect(markup.replace("onclick={requestAiGhost}", "").includes("onclick={requestAiGhost}")).toBe(false);
+  });
+
+  it("keeps project facts behind a separate scope and checks SSH file identity", () => {
+    const request = read("lib/ai/aicomplete.ts");
+    const terminal = read("lib/terminal/Terminal.svelte");
+    const consent = read("lib/ai/AiInlineConsentDialog.svelte");
+    const projectGate = 'if (completionHasProject(i.scope) && i.project)';
+    expect(request.includes(projectGate)).toBe(true);
+    expect(request.replace(projectGate, "").includes(projectGate)).toBe(false);
+    expect(terminal.includes("projectFilesMatchShell(report)")).toBe(true);
+    expect(terminal.includes("projectFilesMatchShell(after)")).toBe(true);
+    expect(consent.includes("{ tail, project }")).toBe(true);
+    expect(terminal.includes("completionUserMessage(inlineConsent)")).toBe(true);
+  });
+
+  it("delays the thinking indicator and reuses a matching answer", () => {
+    const src = read("lib/terminal/Terminal.svelte");
+    const script = src.slice(0, src.lastIndexOf("</script>"));
+    expect(script.includes("thinkingTimer = setTimeout(")).toBe(true);
+    expect(script.includes("if (completionPending) completionThinkingVisible = true")).toBe(true);
+    expect(script.includes("reusableAiSuffix(candidate.line, candidate.suffix, now.typed)")).toBe(true);
   });
 
   it("the quick-ask overlay is a view of the same chat, not a second send path", () => {

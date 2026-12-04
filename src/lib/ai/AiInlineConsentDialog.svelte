@@ -1,12 +1,11 @@
 <script lang="ts">
   // Consent for inline AI completion (v1.37). The chat's consent previews the
-  // exact context of one send; a completion fires on a pause in typing, so this
-  // one explains the *shape* of what leaves — the current line, plus the recent
-  // tail when that scope is on — and lasts for the session (per endpoint).
+  // exact context of one send. A completion fires on a pause in typing, so this
+  // one previews the first send and explains the selected scope for later sends.
   import Modal from "../ui/Modal.svelte";
   import Icon from "../ui/Icon.svelte";
   import { t } from "../i18n";
-  import type { CompletionScope } from "./aicomplete";
+  import { completionHasProject, completionHasTail, type CompletionScope } from "./aicomplete";
 
   let {
     open = false,
@@ -21,18 +20,19 @@
     endpointName: string;
     endpointUrl: string;
     scope?: CompletionScope;
-    /** The current line (and tail), already redacted. */
+    /** The exact redacted user message of the first completion request. */
     preview?: string;
     onconfirm?: () => void;
     oncancel?: () => void;
   } = $props();
 
-  const tail = $derived(scope === "line+tail" ? t("ai.consent.inlineTail", { count: "20" }) : "");
+  const tail = $derived(completionHasTail(scope) ? t("ai.consent.inlineTail", { count: "20" }) : "");
+  const project = $derived(completionHasProject(scope) ? t("ai.consent.inlineProject") : "");
 </script>
 
 <Modal {open} title={t("ai.consent.inlineTitle")} width="w-[30rem]" onclose={oncancel}>
   <div class="space-y-3 text-xs" data-testid="ai-inline-consent">
-    <p class="text-muted">{t("ai.consent.inlineSummary", { tail })}</p>
+    <p class="text-muted">{t("ai.consent.inlineSummary", { tail, project })}</p>
 
     <div class="flex items-center gap-2 rounded border border-edge bg-panel-alt px-2 py-1.5">
       <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ok"></span>
@@ -43,9 +43,7 @@
     {#if preview}
       <div class="overflow-hidden rounded border border-edge bg-panel-alt">
         <div class="border-b border-edge px-2 py-1 text-caption text-muted">
-          {scope === "line+tail"
-            ? t("settings.aiInlineContextTail", { count: "20" })
-            : t("settings.aiInlineContextLine")}
+          {t("ai.consent.inlinePreview")}
         </div>
         <pre
           data-testid="ai-inline-consent-preview"

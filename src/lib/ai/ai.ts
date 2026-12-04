@@ -82,8 +82,8 @@ export type AiInlineComplete = "off" | "history" | "ai" | "both";
 export const AI_INLINE_COMPLETE_MODES: AiInlineComplete[] = ["off", "history", "ai", "both"];
 
 /** What the AI completion may send with the typed line. */
-export type AiInlineCompleteContext = "line" | "line+tail";
-export const AI_INLINE_COMPLETE_CONTEXTS: AiInlineCompleteContext[] = ["line", "line+tail"];
+export type AiInlineCompleteContext = "line" | "line+tail" | "line+project" | "line+tail+project";
+export const AI_INLINE_COMPLETE_CONTEXTS: AiInlineCompleteContext[] = ["line", "line+tail", "line+project", "line+tail+project"];
 
 /** Where "Ask AI" opens: the terminal overlay or the AI dock. */
 export type AiAskTarget = "overlay" | "dock";

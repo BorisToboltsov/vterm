@@ -1,6 +1,6 @@
 <script lang="ts">
   import { writtenByCall } from "../api/call";
-  import { swallow, swallowed } from "../api/diag";
+  import { orNull, swallow, swallowed } from "../api/diag";
   import { onDestroy, onMount } from "svelte";
   import { tooltip } from "../actions/tooltip";
   import { Terminal, type IDecoration, type IDisposable, type IMarker } from "@xterm/xterm";
@@ -42,20 +42,24 @@
   import {
     completionEligible,
     completionOutcome,
+    adaptiveCompletionDelay,
     historySuggestion,
     isAcceptSuggestionKey,
     isModifierOnlyKey,
     isRequestAiKey,
     remainingAiDelay,
+    reusableAiSuffix,
     truncateGhost,
     type Suggestion,
   } from "./autocomplete";
   import {
     COMPLETION_TAIL_LINES,
     COMPLETION_MIN_CHARS,
-    COMPLETION_DEBOUNCE_MS,
     completionCacheKey,
     completionConsentKey,
+    completionHasProject,
+    completionHasTail,
+    completionUserMessage,
     declineCompletionConsent,
     grantCompletionConsent,
     hasCompletionConsent,
@@ -65,7 +69,8 @@
     type CompletionInput,
   } from "../ai/aicomplete";
   import { completionEndpoint, completionReady } from "../ai/ai";
-  import { redactSecrets } from "../ai/redact";
+  import { collectCompletionProjectContext, localProjectPathSuffix, localProjectTargetSuffix, projectFilesMatchShell, type CompletionProjectContext } from "../ai/completioncontext";
+  import { recordCompletionStat } from "../ai/completionstats.svelte";
   import { describeAiError } from "../ai/aierror";
   import AiInlineConsentDialog from "../ai/AiInlineConsentDialog.svelte";
   import {
@@ -74,6 +79,7 @@
     connectSession,
     localList,
     localSubmittedCwd,
+    readLocalText,
     onSessionSubmit,
     openLocalTerminal,
     outputEvent,
@@ -82,6 +88,8 @@
     readShellHistory,
     resizePty,
     sftpList,
+    sftpReadText,
+    shellUser,
     startCompletion,
     watchLocalSubmits,
     writeToTerminal,
@@ -118,6 +126,7 @@
     adopt = null,
     replay = null,
     startDir = null,
+    shellCwd = null,
     waiting = false,
     onadopted,
     onadoptfailed,
@@ -174,6 +183,8 @@
     /** Local tabs: the folder to start the shell in (where it was at the end of
      *  the previous launch); the backend takes it only if it still exists. */
     startDir?: string | null;
+    /** Trusted shell cwd from OSC 7 / OSC 9;9 or the local process. */
+    shellCwd?: string | null;
     /**
      * The tab came back from the previous launch and waits for its button
      * (ADR 0019): the terminal mounts — the list of terminals is flat — but
@@ -385,18 +396,23 @@
   let ghostDecoration: IDecoration | undefined;
   let ghostMarker: IMarker | undefined;
   let completionHandle: CompletionHandle | undefined;
+  let completionHandleEndpointId: string | null = null;
   let completionTimer: ReturnType<typeof setTimeout> | undefined;
+  let thinkingTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshGen = 0;
   let completionFailureNotified = false;
   let completionError: string | null = null;
   let completionNotice = $state<string | null>(null);
   let lastInputAt = Date.now();
+  let typingStreak = 0;
   let aiAttemptedLine: string | null = null;
   /** The user asked for the AI (Ctrl+Shift+Space): skip history until the line
    *  changes, so a history match cannot overwrite the AI answer. */
   let preferAi = false;
   let completionPending = $state(false);
-  let inlineConsent = $state<{ line: string; tail: string } | null>(null);
+  let completionThinkingVisible = $state(false);
+  let lastAiCandidate: { line: string; suffix: string; endpointId: string | null; model: string | null; scope: string; cwd: string | null; expiresAt: number } | null = null;
+  let inlineConsent = $state<CompletionInput | null>(null);
   /** The shell's history file, loaded once per session and merged with the live
    *  capture on every lookup. */
   let autoCompleteHistory: string[] = [];
@@ -450,13 +466,16 @@
   }
 
   function clearGhost() {
+    if (completionHandle) recordCompletionStat(completionHandleEndpointId, "canceled");
     refreshGen++;
     preferAi = false;
     completionPending = false;
+    stopThinkingIndicator();
     completionNotice = null;
     aiAttemptedLine = null;
     completionHandle?.cancel();
     completionHandle = undefined;
+    completionHandleEndpointId = null;
     if (completionTimer) clearTimeout(completionTimer);
     completionTimer = undefined;
     ghostDecoration?.dispose();
@@ -464,6 +483,12 @@
     ghostMarker?.dispose();
     ghostMarker = undefined;
     ghost = null;
+  }
+
+  function stopThinkingIndicator() {
+    if (thinkingTimer) clearTimeout(thinkingTimer);
+    thinkingTimer = undefined;
+    completionThinkingVisible = false;
   }
 
   /** Draw the suffix after the cursor. The decoration starts one cell later so
@@ -518,14 +543,19 @@
   /** Type the accepted suffix into the shell line — no Enter, no execution. */
   function acceptGhost() {
     if (!ghost) return;
+    const source = ghost.source;
     const state = promptLineState();
     const suffix = ghost.text;
     clearGhost();
     if (!state?.atEnd || !suffix) return;
+    if (source === "ai") recordCompletionStat(endpoint?.id, "accepted");
+    lastAiCandidate = null;
+    aiAttemptedLine = state.typed + suffix;
     // The capture sees only user keystrokes; feed the accepted suffix so the
     // line it reconstructs still matches what the shell shows.
     recordTyped(suffix);
     lastInputAt = Date.now();
+    typingStreak = 0;
     writeToTerminal(sessionId, encoder.encode(suffix)).catch(writtenByCall);
     onactivity?.();
   }
@@ -561,6 +591,62 @@
     return autoCompleteHistoryPromise;
   }
 
+  async function readCompletionProject(line: string): Promise<CompletionProjectContext | null> {
+    let project: CompletionProjectContext | null = null;
+    const path = shellCwd;
+    if (path) {
+      // The SFTP channel can be elevated independently of the shell. Its
+      // listing is only suitable for AI when both identities are known and equal.
+      const report = local ? null : await shellUser(sessionId).catch(orNull("ai", "remote completion file identity was not read"));
+      const sameUser = local || (report !== null && projectFilesMatchShell(report));
+      if (sameUser) {
+        project = await collectCompletionProjectContext(path, line, {
+          list: (dir) => local ? localList(dir) : sftpList(sessionId, dir),
+          read: async (file, maxBytes) => {
+            const result = local
+              ? await readLocalText(file, maxBytes)
+              : await sftpReadText(sessionId, file, maxBytes);
+            return result.content;
+          },
+        });
+        if (!local && project) {
+          const after = await shellUser(sessionId).catch(orNull("ai", "remote completion file identity was not rechecked"));
+          const stillSameUser = after !== null && projectFilesMatchShell(after);
+          if (!stillSameUser) project = null;
+        }
+      }
+    }
+    return project;
+  }
+
+  async function prepareCompletionInput(line: string): Promise<CompletionInput> {
+    const scope = settings.ai.inlineCompleteContext;
+    let project: CompletionProjectContext | null = null;
+    if (completionHasProject(scope)) {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      project = await Promise.race([
+        readCompletionProject(line),
+        new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 1200); }),
+      ]);
+      if (timeout) clearTimeout(timeout);
+    }
+    return {
+      settings: $state.snapshot(settings.ai),
+      line,
+      tail: completionHasTail(scope) ? bufferText(COMPLETION_TAIL_LINES) : "",
+      shell: pasteShell,
+      isLocal: local,
+      scope,
+      project,
+    };
+  }
+
+  function consentMatchesInput(input: CompletionInput): boolean {
+    return completionConsent === completionConsentKey(
+      sessionId, completionEndpoint(input.settings)?.id, input.scope,
+    );
+  }
+
   async function refreshGhost() {
     const gen = ++refreshGen;
     if (!autoCompleteOn || !connected) return;
@@ -583,6 +669,15 @@
     const now = promptLineState();
     if (!now || !now.atEnd || !now.clean || now.typed !== state.typed) return clearGhost();
     if (completionPending) return;
+    if (lastAiCandidate) {
+      const candidate = lastAiCandidate;
+      if (candidate.expiresAt > Date.now() && candidate.endpointId === (endpoint?.id ?? null) && candidate.model === (endpoint?.model ?? null) &&
+        candidate.scope === settings.ai.inlineCompleteContext && candidate.cwd === shellCwd) {
+        const remaining = reusableAiSuffix(candidate.line, candidate.suffix, now.typed);
+        if (remaining) return showGhost({ text: remaining, source: "ai" });
+      }
+      lastAiCandidate = null;
+    }
     if (!preferAi) {
       const hist = historySuggestion(
         mergeCommands(capturedCommands, autoCompleteHistory),
@@ -596,19 +691,21 @@
     if (!aiCompleteAllowed) return clearGhost();
     if (now.typed.trim().length < COMPLETION_MIN_CHARS) return clearGhost();
     if (!lineSafeForCompletion(now.typed)) return clearGhost();
-    const wait = remainingAiDelay(lastInputAt, Date.now(), COMPLETION_DEBOUNCE_MS);
+    const wait = remainingAiDelay(lastInputAt, Date.now(), adaptiveCompletionDelay(typingStreak));
     if (!preferAi && wait > 0) {
       scheduleGhostRefresh(wait);
       return;
     }
+    const input = await prepareCompletionInput(now.typed);
+    if (gen !== refreshGen || capture.peek().line !== now.typed || !consentMatchesInput(input) ||
+      !aiCompleteAllowed || (input.project && shellCwd && input.project.cwd !== shellCwd)) return;
+    const pathSuffix = localProjectPathSuffix(now.typed, input.project ?? null);
+    if (pathSuffix) return showGhost({ text: pathSuffix, source: "files" });
+    const targetSuffix = localProjectTargetSuffix(now.typed, input.project ?? null);
+    if (targetSuffix) return showGhost({ text: targetSuffix, source: "files" });
     if (!hasCompletionConsent(completionConsent)) {
       if (!isCompletionDeclined(completionConsent)) {
-        inlineConsent = {
-          line: now.typed,
-          tail: settings.ai.inlineCompleteContext === "line+tail"
-            ? bufferText(COMPLETION_TAIL_LINES)
-            : "",
-        };
+        inlineConsent = input;
         // While the consent is open, do not let a history match replace the
         // answer the user is about to allow.
         clearGhost();
@@ -617,7 +714,7 @@
       }
       return clearGhost();
     }
-    await startAiCompletion(now.typed);
+    await startAiCompletion(input);
   }
 
   /** The explicit "ask the AI" chord: history is skipped for this line, so a
@@ -628,7 +725,7 @@
     notifyInfo(message, { source: "ai", sessionId });
   }
 
-  function requestAiGhost() {
+  async function requestAiGhost() {
     if (!aiCompleteAllowed) {
       rejectAiRequest(t("ai.inline.aiOff"));
       return;
@@ -646,14 +743,13 @@
       rejectAiRequest(t("ai.inline.secretLine"));
       return;
     }
+    const input = await prepareCompletionInput(state.typed);
+    const still = promptLineState();
+    if (!still?.atEnd || !still.clean || still.typed !== state.typed || !aiCompleteAllowed || !consentMatchesInput(input) ||
+      (input.project && shellCwd && input.project.cwd !== shellCwd)) return;
     if (!hasCompletionConsent(completionConsent)) {
       if (!isCompletionDeclined(completionConsent)) {
-        inlineConsent = {
-          line: state.typed,
-          tail: settings.ai.inlineCompleteContext === "line+tail"
-            ? bufferText(COMPLETION_TAIL_LINES)
-            : "",
-        };
+        inlineConsent = input;
         clearGhost();
         preferAi = true;
       } else {
@@ -661,9 +757,10 @@
       }
       return;
     }
+    lastAiCandidate = null;
     clearGhost();
     preferAi = true;
-    void startAiCompletion(state.typed);
+    void startAiCompletion(input);
   }
 
   /** Handle the chord before xterm processes the Space key. */
@@ -674,40 +771,46 @@
     if (!e.repeat) requestAiGhost();
   }
 
-  async function startAiCompletion(line: string) {
+  async function startAiCompletion(input: CompletionInput) {
+    const line = input.line;
+    const statsEndpointId = completionEndpoint(input.settings)?.id ?? null;
     completionHandle?.cancel();
     completionError = null;
     completionNotice = null;
     aiAttemptedLine = line;
-    const input: CompletionInput = {
-      settings: settings.ai,
-      line,
-      tail: settings.ai.inlineCompleteContext === "line+tail"
-        ? bufferText(COMPLETION_TAIL_LINES)
-        : "",
-      shell: pasteShell,
-      isLocal: local,
-      scope: settings.ai.inlineCompleteContext,
-    };
     const key = completionCacheKey(input);
     const cached = completionCache.get(key);
     if (cached) {
       completionPending = false;
       if (!showGhost({ text: cached, source: "ai" })) {
         completionNotice = t("ai.inline.cannotDisplay");
+      } else {
+        lastAiCandidate = { line, suffix: cached, endpointId: endpoint?.id ?? null, model: endpoint?.model ?? null,
+          scope: settings.ai.inlineCompleteContext, cwd: shellCwd, expiresAt: Date.now() + 5000 };
       }
       return;
     }
 
     completionPending = true;
+    const requestStarted = Date.now();
+    recordCompletionStat(statsEndpointId, "requests");
+    stopThinkingIndicator();
+    thinkingTimer = setTimeout(() => {
+      thinkingTimer = undefined;
+      if (completionPending) completionThinkingVisible = true;
+    }, 300);
     const handle = startCompletion(input, (message) => {
       completionError = message;
     });
     completionHandle = handle;
+    completionHandleEndpointId = statsEndpointId;
     const raw = await handle.promise;
     if (completionHandle !== handle) return;
     completionHandle = undefined;
+    completionHandleEndpointId = null;
     completionPending = false;
+    stopThinkingIndicator();
+    if (!consentMatchesInput(input)) return;
     const now = promptLineState();
     if (!now?.atEnd || !now.clean || now.typed !== line) {
       completionNotice = t("ai.inline.lineChanged");
@@ -715,6 +818,7 @@
     }
     const outcome = completionOutcome(raw, line);
     if (outcome.kind !== "suggestion") {
+      recordCompletionStat(statsEndpointId, outcome.kind === "noSuggestion" ? "empty" : outcome.kind, Date.now() - requestStarted);
       completionNotice = t(outcome.kind === "failed" ? "ai.inline.failed" :
         outcome.kind === "invalid" ? "ai.inline.invalidSuggestion" : "ai.inline.noSuggestion");
       // A cancelled request resolves null too, but then the handle is no longer
@@ -735,18 +839,29 @@
     completionCache.set(key, suffix);
     if (!showGhost({ text: suffix, source: "ai" })) {
       completionNotice = t("ai.inline.cannotDisplay");
+    } else {
+      recordCompletionStat(statsEndpointId, "shown", Date.now() - requestStarted);
+      lastAiCandidate = { line, suffix, endpointId: endpoint?.id ?? null, model: endpoint?.model ?? null,
+        scope: settings.ai.inlineCompleteContext, cwd: shellCwd, expiresAt: Date.now() + 5000 };
     }
   }
 
   function confirmInlineConsent() {
-    grantCompletionConsent(completionConsent);
     const pending = inlineConsent;
     inlineConsent = null;
-    if (pending) void startAiCompletion(pending.line);
+    if (pending) {
+      if (capture.peek().line === pending.line && aiCompleteAllowed && consentMatchesInput(pending) &&
+        (!pending.project || !shellCwd || pending.project.cwd === shellCwd)) {
+        grantCompletionConsent(completionConsent);
+        void startAiCompletion(pending);
+      }
+      else rejectAiRequest(t("ai.inline.lineChanged"));
+    }
   }
 
   function cancelInlineConsent() {
-    declineCompletionConsent(completionConsent);
+    const pending = inlineConsent;
+    if (pending && consentMatchesInput(pending)) declineCompletionConsent(completionConsent);
     inlineConsent = null;
     preferAi = false;
     notifyInfo(t("ai.inline.declined"), { source: "ai", sessionId });
@@ -1311,7 +1426,9 @@
     // Forward keystrokes to the remote shell.
     term.onData((d) => {
       onactivity?.();
-      lastInputAt = Date.now();
+      const now = Date.now();
+      typingStreak = now - lastInputAt < 500 ? Math.min(typingStreak + 1, 5) : 1;
+      lastInputAt = now;
       // `?` on an empty prompt is the quick-ask leader (v1.37): it never reaches
       // the shell, so the line stays empty and the overlay opens over it.
       if (onAskInline && settings.ai.askPrefix && d === "?" && atEmptyPrompt()) {
@@ -1730,6 +1847,7 @@
     container?.removeEventListener("keydown", onCompletionShortcut, { capture: true });
     unlisten.forEach((u) => u());
     completionHandle?.cancel();
+    if (thinkingTimer) clearTimeout(thinkingTimer);
     if (completionTimer) clearTimeout(completionTimer);
     ghostDecoration?.dispose();
     ghostMarker?.dispose();
@@ -1777,12 +1895,12 @@
   />
   <!-- What the ghost text is and how to take it: a small line over the bottom of
        the terminal, visible only while a suggestion is up or the AI is asked. -->
-  {#if completionPending || ghost || completionNotice}
+  {#if completionThinkingVisible || ghost || completionNotice}
     <div
       class="pointer-events-none absolute inset-x-3 bottom-1 z-10 flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded bg-panel-alt/90 px-1.5 py-0.5 text-meta text-muted shadow-sm"
       data-testid="ai-inline-hint"
     >
-      {#if completionPending}
+      {#if completionThinkingVisible}
         <span class="flex items-center gap-1 text-accent">
           <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-accent"></span>
           {t("ai.inline.thinking")}
@@ -1790,17 +1908,18 @@
       {:else if ghost}
         <span><span class="text-accent">→</span> {t("ai.inline.hintAccept")}</span>
         <span><span class="text-accent">Esc</span> {t("ai.inline.hintDismiss")}</span>
-        {#if ghost.source === "history"}
+        {#if ghost.source !== "ai"}
           <button
             type="button"
             class="pointer-events-auto rounded px-1 hover:bg-edge hover:text-text"
             aria-label={t("ai.inline.askNow")}
             onmousedown={(e) => e.preventDefault()}
             onclick={requestAiGhost}
-          ><span class="text-accent">Ctrl+Shift+Space</span> {t("ai.inline.hintAi")}</button>
+          ><span class="text-accent">Ctrl+Shift+Space</span> {t("ai.inline.askNow")}</button>
         {/if}
         <span class="ml-auto">
-          {ghost.source === "history" ? t("ai.inline.sourceHistory") : t("ai.inline.sourceAi")}
+          {ghost.source === "history" ? t("ai.inline.sourceHistory") :
+            ghost.source === "files" ? t("ai.inline.sourceFiles") : t("ai.inline.sourceAi")}
         </span>
       {:else if completionNotice}
         <span>{completionNotice}</span>
@@ -1838,12 +1957,10 @@
        endpoint, and that a suggestion never runs by itself. -->
   <AiInlineConsentDialog
     open={inlineConsent !== null}
-    endpointName={endpoint?.name ?? ""}
-    endpointUrl={endpoint?.baseUrl ?? ""}
+    endpointName={inlineConsent ? completionEndpoint(inlineConsent.settings)?.name ?? "" : ""}
+    endpointUrl={inlineConsent ? completionEndpoint(inlineConsent.settings)?.baseUrl ?? "" : ""}
     scope={settings.ai.inlineCompleteContext}
-    preview={inlineConsent
-      ? redactSecrets([inlineConsent.line, inlineConsent.tail].filter(Boolean).join("\n")).text
-      : ""}
+    preview={inlineConsent ? completionUserMessage(inlineConsent) : ""}
     onconfirm={confirmInlineConsent}
     oncancel={cancelInlineConsent}
   />

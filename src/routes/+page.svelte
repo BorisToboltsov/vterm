@@ -4012,6 +4012,7 @@
                     adopt={tab.adopt ?? null}
                     replay={tab.replay ?? null}
                     startDir={tab.kind === "local" ? (tab.startDir ?? null) : null}
+                    shellCwd={terminalCwd[tab.sessionId] ?? null}
                     waiting={!!tab.waiting}
                     onadopted={() => {
                       clearAdopt(tab.sessionId);

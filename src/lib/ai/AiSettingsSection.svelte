@@ -18,6 +18,7 @@
     defaultPrompt,
     resolvePromptContent,
     completionReady,
+    completionEndpoint,
     AI_PROMPT_KINDS,
     type AiProvider,
     type AiPromptKind,
@@ -38,6 +39,12 @@
   import ConfirmDialog from "../ui/ConfirmDialog.svelte";
   import { t, availableLocales } from "../i18n";
   import type { MessageKey } from "../i18n/messages";
+  import { completionStatsFor, resetCompletionStats } from "./completionstats.svelte";
+
+  const completionStatsId = $derived(completionEndpoint(settings.ai)?.id ?? null);
+  const completionStats = $derived(completionStatsFor(completionStatsId));
+  const completionSettled = $derived(completionStats.shown + completionStats.empty + completionStats.failed + completionStats.invalid);
+  const completionAverageMs = $derived(completionSettled ? Math.round(completionStats.totalMs / completionSettled) : 0);
 
   // Collapsible prompt sections (whole section + per kind).
   let promptsOpen = $state(false);
@@ -697,8 +704,22 @@
   <select class="mt-1 {inputCls}" bind:value={settings.ai.inlineCompleteContext}>
     <option value="line">{t("settings.aiInlineContextLine")}</option>
     <option value="line+tail">{t("settings.aiInlineContextTail", { count: "20" })}</option>
+    <option value="line+project">{t("settings.aiInlineContextProject")}</option>
+    <option value="line+tail+project">{t("settings.aiInlineContextTailProject", { count: "20" })}</option>
   </select>
 </label>
+<div class="mt-1 flex items-center gap-2 text-caption text-muted">
+  <span>{t("settings.aiInlineStats", {
+    requests: String(completionStats.requests),
+    shown: String(completionStats.shown),
+    accepted: String(completionStats.accepted),
+    canceled: String(completionStats.canceled),
+    ms: String(completionAverageMs),
+  })}</span>
+  <button type="button" class="underline hover:text-text" onclick={() => resetCompletionStats(completionStatsId)}>
+    {t("settings.aiInlineStatsReset")}
+  </button>
+</div>
 <label class="mt-1 flex items-center gap-2 text-xs text-muted">
   <input type="checkbox" bind:checked={settings.ai.inlineCompleteOnProd} />
   <span>{t("settings.aiInlineProd")}<InfoHint text={t("settings.aiInlineProdHint")} /></span>
