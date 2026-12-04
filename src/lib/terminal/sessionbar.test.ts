@@ -14,6 +14,7 @@ const base: SessionBarInput = {
   smartLogs: true,
   structured: false,
   ai: true,
+  inlineAi: true,
 };
 
 const none: SessionBarParts = {
@@ -21,6 +22,7 @@ const none: SessionBarParts = {
   viewToggle: false,
   clear: false,
   askAi: false,
+  completeAi: false,
 };
 
 describe("sessionBarParts", () => {
@@ -30,10 +32,11 @@ describe("sessionBarParts", () => {
       viewToggle: true,
       clear: true,
       askAi: true,
+      completeAi: true,
     });
   });
   it("holds the terminal's tools and nothing else — a file is a tab of the centre (v1.8)", () => {
-    expect(Object.keys(sessionBarParts(base)).sort()).toEqual(["askAi", "clear", "search", "viewToggle"]);
+    expect(Object.keys(sessionBarParts(base)).sort()).toEqual(["askAi", "clear", "completeAi", "search", "viewToggle"]);
   });
   it("the structured view keeps only the toggle to get back", () => {
     expect(sessionBarParts({ ...base, structured: true })).toEqual({ ...none, viewToggle: true });
@@ -46,12 +49,17 @@ describe("sessionBarParts", () => {
       ...none,
       clear: true,
       askAi: true,
+      completeAi: true,
     });
   });
   it("Ask AI needs the assistant (configured, server not noAi)", () => {
     const p = sessionBarParts({ ...base, ai: false });
     expect(p.askAi).toBe(false);
     expect(p.clear).toBe(true);
+  });
+  it("shows command completion only when its AI source is selected", () => {
+    expect(sessionBarParts({ ...base, inlineAi: false }).completeAi).toBe(false);
+    expect(sessionBarParts(base).completeAi).toBe(true);
   });
 });
 
@@ -71,13 +79,13 @@ describe("showSessionBar", () => {
 });
 
 describe("tools in a narrow strip (v1.35)", () => {
-  const all = { search: true, viewToggle: true, clear: true, askAi: true };
+  const all = { search: true, viewToggle: true, clear: true, askAi: true, completeAi: true };
   const S = SESSION_TOOL_SIZES;
 
   it("measures the row the tools take", () => {
-    expect(sessionToolsWidth(all)).toBe(S.pad + 3 * S.icon + S.toggle + 3 * S.gap);
-    expect(sessionToolsWidth({ search: false, viewToggle: false, clear: true, askAi: false })).toBe(S.pad + S.icon);
-    expect(sessionToolsWidth({ search: false, viewToggle: false, clear: false, askAi: false })).toBe(0);
+    expect(sessionToolsWidth(all)).toBe(S.pad + 4 * S.icon + S.toggle + 4 * S.gap);
+    expect(sessionToolsWidth({ search: false, viewToggle: false, clear: true, askAi: false, completeAi: false })).toBe(S.pad + S.icon);
+    expect(sessionToolsWidth({ search: false, viewToggle: false, clear: false, askAi: false, completeAi: false })).toBe(0);
   });
 
   it("stands them in the row while the views keep their room, else under one «⋯»", () => {

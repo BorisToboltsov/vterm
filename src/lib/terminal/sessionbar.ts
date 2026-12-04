@@ -1,5 +1,6 @@
 // The session bar over a terminal: its tools — full-buffer search, Raw ↔ Table,
-// clear, ask the assistant about the selection. It replaced the Raw/Table switch
+// clear, ask the assistant about the selection, complete a command. It replaced
+// the Raw/Table switch
 // that floated over the top-right of the terminal — there it covered the first
 // row of full-screen programs (nano's title line, htop's header). While the
 // connection has files open, the tools stand at the right end of the strip of
@@ -20,6 +21,8 @@ export interface SessionBarInput {
   structured: boolean;
   /** The assistant is configured and this server is not `noAi`. */
   ai: boolean;
+  /** AI completion is selected and this server is not `noAi`. */
+  inlineAi: boolean;
 }
 
 export interface SessionBarParts {
@@ -27,6 +30,7 @@ export interface SessionBarParts {
   viewToggle: boolean;
   clear: boolean;
   askAi: boolean;
+  completeAi: boolean;
 }
 
 export function sessionBarParts(i: SessionBarInput): SessionBarParts {
@@ -40,12 +44,13 @@ export function sessionBarParts(i: SessionBarInput): SessionBarParts {
     viewToggle: tools,
     clear: raw,
     askAi: raw && i.ai,
+    completeAi: raw && i.inlineAi,
   };
 }
 
 /** Whether the bar renders at all. */
 export function showSessionBar(p: SessionBarParts): boolean {
-  return p.search || p.viewToggle || p.clear || p.askAi;
+  return p.search || p.viewToggle || p.clear || p.askAi || p.completeAi;
 }
 
 /**
@@ -58,7 +63,7 @@ export const SESSION_TOOL_SIZES = { icon: 22, toggle: 92, gap: 4, pad: 12, views
 
 /** How wide the tools stand in a row. */
 export function sessionToolsWidth(p: SessionBarParts): number {
-  const icons = [p.askAi, p.clear, p.search].filter(Boolean).length;
+  const icons = [p.askAi, p.completeAi, p.clear, p.search].filter(Boolean).length;
   const parts = icons + (p.viewToggle ? 1 : 0);
   if (parts === 0) return 0;
   const S = SESSION_TOOL_SIZES;

@@ -460,6 +460,7 @@
       selectionText?: () => string;
       bufferText?: (maxLines?: number) => string;
       find?: () => void;
+      requestAiCompletion?: () => void;
       focus?: () => void;
       pasteText?: (text: string, singleLineOnly?: boolean) => void;
       pasteInto?: (text: string) => void;
@@ -3014,6 +3015,13 @@
         onSelect: () => explainWithAi(sid, termRefs[sid]?.selectionText?.() ?? ""),
       });
     }
+    if (bar.completeAi) {
+      items.push({
+        icon: "bulb",
+        label: t("ai.inline.requestCompletion"),
+        onSelect: () => termRefs[sid]?.requestAiCompletion?.(),
+      });
+    }
     if (bar.clear) items.push({ icon: "trash", label: t("sessionBar.clear"), onSelect: () => termRefs[sid]?.clear?.() });
     if (bar.search) items.push({ icon: "search", label: t("search.open"), onSelect: () => termRefs[sid]?.find?.() });
     if (bar.viewToggle) {
@@ -3302,12 +3310,12 @@
      the pane shows and `paneId` the pane (both null for the single strip). The top line marks the tab in
      focus only — the one the docks and the status bar follow (tabstrip.ts); the
      tab another pane shows is lit without it. -->
-<!-- The terminal's tools: ask the assistant about the selection, clear,
-     search, Raw/Table. They stand at the right end of the row above the
+<!-- The terminal's tools: ask the assistant about the selection, complete a
+     command, clear, search, Raw/Table. They stand at the right end of the row above the
      terminal — its own bar, or, while the connection has files open, the strip
      of the zone that shows it. Which of them there are — sessionbar.ts. -->
 {#snippet sessionTools(tab: Tab, bar: ReturnType<typeof sessionBarParts>)}
-  {#if bar.search || bar.viewToggle || bar.clear || bar.askAi}
+  {#if bar.search || bar.viewToggle || bar.clear || bar.askAi || bar.completeAi}
     <div class="flex shrink-0 items-center gap-1 px-1.5 py-0.5">
       {#if bar.askAi}
         {@const hasSel = (termSelection[tab.sessionId] ?? 0) > 0}
@@ -3328,6 +3336,17 @@
               : explainWithAi(tab.sessionId, termRefs[tab.sessionId]?.selectionText?.() ?? "")}
         >
           <Icon name="aiMark" size={14} />
+        </button>
+      {/if}
+      {#if bar.completeAi}
+        <button
+          class="flex items-center rounded p-1 text-muted hover:bg-edge hover:text-text"
+          data-testid="session-bar-complete-ai"
+          use:tooltip={t("ai.inline.requestCompletion")}
+          aria-label={t("ai.inline.requestCompletion")}
+          onclick={() => termRefs[tab.sessionId]?.requestAiCompletion?.()}
+        >
+          <Icon name="bulb" size={14} />
         </button>
       {/if}
       {#if bar.clear}
@@ -3734,6 +3753,7 @@
                 smartLogs: settings.smartLogs.enabled,
                 structured: !!termStructured[tab.sessionId],
                 ai: aiOn && bcSrv?.noAi !== true,
+                inlineAi: (settings.ai.inlineComplete === "ai" || settings.ai.inlineComplete === "both") && bcSrv?.noAi !== true,
               })}
               {@const ws = getWorkspace(tab.sessionId)}
               {@const views = ws.layout}

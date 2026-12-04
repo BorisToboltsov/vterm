@@ -37,24 +37,26 @@ describe("inline AI completion guard", () => {
     expect(refresh.indexOf("remainingAiDelay(")).toBeLessThan(refresh.indexOf("startAiCompletion(input)"));
   });
 
-  it("shows an inline result when an explicit AI request has no completion", () => {
-    const src = read("lib/terminal/Terminal.svelte");
-    expect(src.includes('"ai.inline.noSuggestion"')).toBe(true);
-    expect(src.includes("completionThinkingVisible || ghost || completionNotice")).toBe(true);
-  });
-
-  it("also reports empty automatic responses and suggestions that cannot be displayed", () => {
+  it("uses toasts and the journal for completion results, with no row over the terminal", () => {
     const src = read("lib/terminal/Terminal.svelte");
     const script = src.slice(0, src.lastIndexOf("</script>"));
-    const start = script.indexOf("const outcome = completionOutcome(raw, line)");
-    expect(start).toBeGreaterThan(-1);
-    const result = script.slice(start, script.indexOf("const suffix = outcome.suffix", start));
-    expect(result.includes("completionNotice = t(")).toBe(true);
-    expect(result.includes("if (preferAi)")).toBe(false);
-    expect(script.includes('if (!showGhost({ text: suffix, source: "ai" }))')).toBe(true);
-    expect(script.includes('completionNotice = t("ai.inline.lineChanged")')).toBe(true);
+    const markup = src.slice(src.lastIndexOf("</script>"));
+    expect(script.includes("completionToastKind(problem, explicit)")).toBe(true);
+    expect(script.includes("notifyInfo(message, { source: \"ai\", sessionId })")).toBe(true);
+    expect(script.includes("notifyError(message, { source: \"ai\", sessionId })")).toBe(true);
+    expect(markup.includes('data-testid="ai-inline-hint"')).toBe(false);
+    expect(script.includes("inlineConsentExplicit = true")).toBe(true);
+    expect(script.includes("const explicit = inlineConsentExplicit")).toBe(true);
+    expect(script.includes("startAiCompletion(pending, explicit)")).toBe(true);
+  });
+
+  it("does not retry the same line after a quiet automatic miss", () => {
+    const src = read("lib/terminal/Terminal.svelte");
+    const script = src.slice(0, src.lastIndexOf("</script>"));
+    expect(script.includes("reportCompletionProblem(outcome.kind, explicit)")).toBe(true);
+    expect(script.includes('reportCompletionProblem("cannotDisplay", explicit)')).toBe(true);
     const refresh = script.slice(script.indexOf("async function refreshGhost()"), script.indexOf("function rejectAiRequest("));
-    expect(refresh.indexOf("if (completionNotice) return;")).toBeLessThan(refresh.indexOf("const state = promptLineState()"));
+    expect(refresh.includes("if (aiAttemptedLine === now.typed) return;")).toBe(true);
   });
 
   it("captures the shortcut before xterm and leaves modifier keydowns alone", () => {
@@ -65,9 +67,15 @@ describe("inline AI completion guard", () => {
     expect(script.includes('container?.removeEventListener("keydown", onCompletionShortcut, { capture: true })')).toBe(true);
     expect(script.includes("if (isModifierOnlyKey(e)) return true;")).toBe(true);
     expect(script.replace(capture, "").includes(capture)).toBe(false);
-    const markup = src.slice(src.lastIndexOf("</script>"));
-    expect(markup.includes("onclick={requestAiGhost}")).toBe(true);
-    expect(markup.replace("onclick={requestAiGhost}", "").includes("onclick={requestAiGhost}")).toBe(false);
+    expect(script.includes("if (isRequestAiKey(e))")).toBe(true);
+  });
+
+  it("keeps a clickable manual request in both terminal tool layouts", () => {
+    const terminal = read("lib/terminal/Terminal.svelte");
+    const page = read("routes/+page.svelte");
+    expect(terminal.includes("export function requestAiCompletion()")).toBe(true);
+    expect(page.includes("termRefs[tab.sessionId]?.requestAiCompletion?.()")).toBe(true);
+    expect(page.includes("termRefs[sid]?.requestAiCompletion?.()")).toBe(true);
   });
 
   it("keeps project facts behind a separate scope and checks SSH file identity", () => {
@@ -83,11 +91,12 @@ describe("inline AI completion guard", () => {
     expect(terminal.includes("completionUserMessage(inlineConsent)")).toBe(true);
   });
 
-  it("delays the thinking indicator and reuses a matching answer", () => {
+  it("delays the explicit thinking toast and reuses a matching answer", () => {
     const src = read("lib/terminal/Terminal.svelte");
     const script = src.slice(0, src.lastIndexOf("</script>"));
     expect(script.includes("thinkingTimer = setTimeout(")).toBe(true);
-    expect(script.includes("if (completionPending) completionThinkingVisible = true")).toBe(true);
+    expect(script.includes('notifyInfo(t("ai.inline.thinking"), { source: "ai", sessionId, ttl: 0 })')).toBe(true);
+    expect(script.includes("dismissToast(thinkingToastId)")).toBe(true);
     expect(script.includes("reusableAiSuffix(candidate.line, candidate.suffix, now.typed)")).toBe(true);
   });
 

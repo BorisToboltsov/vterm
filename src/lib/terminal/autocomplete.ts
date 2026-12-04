@@ -100,6 +100,14 @@ export function completionOutcome(raw: string | null, line: string):
   return suffix ? { kind: "suggestion", suffix } : { kind: "invalid" };
 }
 
+export type CompletionProblem = "failed" | "invalid" | "noSuggestion" | "lineChanged" | "cannotDisplay";
+
+/** Routine automatic misses stay quiet; an explicit request always gets an answer. */
+export function completionToastKind(problem: CompletionProblem, explicit: boolean): "info" | "error" | null {
+  if (problem === "noSuggestion" || problem === "lineChanged") return explicit ? "info" : null;
+  return "error";
+}
+
 /**
  * Fit a suggestion into the cells left after the cursor. A terminal cell is one
  * column; wide glyphs (CJK, emoji) occupy two, so this is a character-count

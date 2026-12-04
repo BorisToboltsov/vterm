@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   completionEligible,
   completionOutcome,
+  completionToastKind,
   adaptiveCompletionDelay,
   reusableAiSuffix,
   historySuggestion,
@@ -109,6 +110,24 @@ describe("completionOutcome", () => {
 
   it("returns a usable suffix", () => {
     expect(completionOutcome("git status", "git st")).toEqual({ kind: "suggestion", suffix: "atus" });
+  });
+});
+
+describe("completionToastKind", () => {
+  it("reports every explicit outcome, including no suggestion", () => {
+    expect(completionToastKind("noSuggestion", true)).toBe("info");
+    expect(completionToastKind("lineChanged", true)).toBe("info");
+    expect(completionToastKind("failed", true)).toBe("error");
+    expect(completionToastKind("invalid", true)).toBe("error");
+    expect(completionToastKind("cannotDisplay", true)).toBe("error");
+  });
+
+  it("keeps routine automatic misses quiet and reports failures", () => {
+    expect(completionToastKind("noSuggestion", false)).toBeNull();
+    expect(completionToastKind("lineChanged", false)).toBeNull();
+    expect(completionToastKind("failed", false)).toBe("error");
+    expect(completionToastKind("invalid", false)).toBe("error");
+    expect(completionToastKind("cannotDisplay", false)).toBe("error");
   });
 });
 

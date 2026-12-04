@@ -14,7 +14,7 @@
   import { parseOsc7, parseOsc9 } from "./osc";
   import Icon from "../ui/Icon.svelte";
   import { t } from "../i18n";
-  import { notifyError, notifyInfo, notifySuccess } from "../stores/toasts.svelte";
+  import { dismissToast, notifyError, notifyInfo, notifySuccess } from "../stores/toasts.svelte";
   import { clickLink, terminalLinkGate, terminalLinkHandler } from "../stores/linkopen.svelte";
   import { modifierHeld } from "../stores/linkhint.svelte";
   import { createFileLinks, type FileLinks, type SavedBlock } from "./filelinkprovider";
@@ -42,6 +42,7 @@
   import {
     completionEligible,
     completionOutcome,
+    completionToastKind,
     adaptiveCompletionDelay,
     historySuggestion,
     isAcceptSuggestionKey,
@@ -51,6 +52,7 @@
     reusableAiSuffix,
     truncateGhost,
     type Suggestion,
+    type CompletionProblem,
   } from "./autocomplete";
   import {
     COMPLETION_TAIL_LINES,
@@ -399,10 +401,10 @@
   let completionHandleEndpointId: string | null = null;
   let completionTimer: ReturnType<typeof setTimeout> | undefined;
   let thinkingTimer: ReturnType<typeof setTimeout> | undefined;
+  let thinkingToastId: string | null = null;
   let refreshGen = 0;
   let completionFailureNotified = false;
   let completionError: string | null = null;
-  let completionNotice = $state<string | null>(null);
   let lastInputAt = Date.now();
   let typingStreak = 0;
   let aiAttemptedLine: string | null = null;
@@ -410,9 +412,9 @@
    *  changes, so a history match cannot overwrite the AI answer. */
   let preferAi = false;
   let completionPending = $state(false);
-  let completionThinkingVisible = $state(false);
   let lastAiCandidate: { line: string; suffix: string; endpointId: string | null; model: string | null; scope: string; cwd: string | null; expiresAt: number } | null = null;
   let inlineConsent = $state<CompletionInput | null>(null);
+  let inlineConsentExplicit = false;
   /** The shell's history file, loaded once per session and merged with the live
    *  capture on every lookup. */
   let autoCompleteHistory: string[] = [];
@@ -471,7 +473,6 @@
     preferAi = false;
     completionPending = false;
     stopThinkingIndicator();
-    completionNotice = null;
     aiAttemptedLine = null;
     completionHandle?.cancel();
     completionHandle = undefined;
@@ -488,7 +489,8 @@
   function stopThinkingIndicator() {
     if (thinkingTimer) clearTimeout(thinkingTimer);
     thinkingTimer = undefined;
-    completionThinkingVisible = false;
+    if (thinkingToastId) dismissToast(thinkingToastId);
+    thinkingToastId = null;
   }
 
   /** Draw the suffix after the cursor. The decoration starts one cell later so
@@ -650,9 +652,6 @@
   async function refreshGhost() {
     const gen = ++refreshGen;
     if (!autoCompleteOn || !connected) return;
-    // A finished request remains explained until the user's next input. Shell
-    // output can redraw the prompt and must not erase the result immediately.
-    if (completionNotice) return;
     if (search.open || history.open || structured) return clearGhost();
     if (!term || term.hasSelection()) return clearGhost();
     const focused =
@@ -706,6 +705,7 @@
     if (!hasCompletionConsent(completionConsent)) {
       if (!isCompletionDeclined(completionConsent)) {
         inlineConsent = input;
+        inlineConsentExplicit = false;
         // While the consent is open, do not let a history match replace the
         // answer the user is about to allow.
         clearGhost();
@@ -721,8 +721,21 @@
    *  history match cannot hide the answer the user asked for. */
   function rejectAiRequest(message: string) {
     clearGhost();
-    completionNotice = message;
     notifyInfo(message, { source: "ai", sessionId });
+  }
+
+  function reportCompletionProblem(problem: CompletionProblem, explicit: boolean) {
+    const kind = completionToastKind(problem, explicit);
+    if (!kind || (!explicit && completionFailureNotified)) return;
+    if (!explicit) completionFailureNotified = true;
+    const message = problem === "failed" && completionError
+      ? describeAiError(completionError)
+      : t(problem === "failed" ? "ai.inline.failed" :
+        problem === "invalid" ? "ai.inline.invalidSuggestion" :
+        problem === "noSuggestion" ? "ai.inline.noSuggestion" :
+        problem === "lineChanged" ? "ai.inline.lineChanged" : "ai.inline.cannotDisplay");
+    if (kind === "error") notifyError(message, { source: "ai", sessionId });
+    else notifyInfo(message, { source: "ai", sessionId });
   }
 
   async function requestAiGhost() {
@@ -750,6 +763,7 @@
     if (!hasCompletionConsent(completionConsent)) {
       if (!isCompletionDeclined(completionConsent)) {
         inlineConsent = input;
+        inlineConsentExplicit = true;
         clearGhost();
         preferAi = true;
       } else {
@@ -760,7 +774,12 @@
     lastAiCandidate = null;
     clearGhost();
     preferAi = true;
-    void startAiCompletion(input);
+    void startAiCompletion(input, true);
+  }
+
+  /** The session toolbar offers the same manual request as Ctrl+Shift+Space. */
+  export function requestAiCompletion() {
+    void requestAiGhost();
   }
 
   /** Handle the chord before xterm processes the Space key. */
@@ -771,19 +790,24 @@
     if (!e.repeat) requestAiGhost();
   }
 
-  async function startAiCompletion(input: CompletionInput) {
+  async function startAiCompletion(input: CompletionInput, explicit = false) {
     const line = input.line;
     const statsEndpointId = completionEndpoint(input.settings)?.id ?? null;
-    completionHandle?.cancel();
+    if (completionHandle) {
+      recordCompletionStat(completionHandleEndpointId, "canceled");
+      completionHandle.cancel();
+      completionHandle = undefined;
+      completionHandleEndpointId = null;
+    }
+    stopThinkingIndicator();
     completionError = null;
-    completionNotice = null;
     aiAttemptedLine = line;
     const key = completionCacheKey(input);
     const cached = completionCache.get(key);
     if (cached) {
       completionPending = false;
       if (!showGhost({ text: cached, source: "ai" })) {
-        completionNotice = t("ai.inline.cannotDisplay");
+        reportCompletionProblem("cannotDisplay", explicit);
       } else {
         lastAiCandidate = { line, suffix: cached, endpointId: endpoint?.id ?? null, model: endpoint?.model ?? null,
           scope: settings.ai.inlineCompleteContext, cwd: shellCwd, expiresAt: Date.now() + 5000 };
@@ -794,10 +818,11 @@
     completionPending = true;
     const requestStarted = Date.now();
     recordCompletionStat(statsEndpointId, "requests");
-    stopThinkingIndicator();
     thinkingTimer = setTimeout(() => {
       thinkingTimer = undefined;
-      if (completionPending) completionThinkingVisible = true;
+      if (completionPending && explicit) {
+        thinkingToastId = notifyInfo(t("ai.inline.thinking"), { source: "ai", sessionId, ttl: 0 });
+      }
     }, 300);
     const handle = startCompletion(input, (message) => {
       completionError = message;
@@ -813,23 +838,13 @@
     if (!consentMatchesInput(input)) return;
     const now = promptLineState();
     if (!now?.atEnd || !now.clean || now.typed !== line) {
-      completionNotice = t("ai.inline.lineChanged");
+      reportCompletionProblem("lineChanged", explicit);
       return;
     }
     const outcome = completionOutcome(raw, line);
     if (outcome.kind !== "suggestion") {
       recordCompletionStat(statsEndpointId, outcome.kind === "noSuggestion" ? "empty" : outcome.kind, Date.now() - requestStarted);
-      completionNotice = t(outcome.kind === "failed" ? "ai.inline.failed" :
-        outcome.kind === "invalid" ? "ai.inline.invalidSuggestion" : "ai.inline.noSuggestion");
-      // A cancelled request resolves null too, but then the handle is no longer
-      // ours; here the request really ended without an answer.
-      if (raw === null && (!completionFailureNotified || preferAi)) {
-        completionFailureNotified = true;
-        notifyError(completionError ? describeAiError(completionError) : t("ai.inline.failed"), {
-          source: "ai",
-          sessionId,
-        });
-      }
+      reportCompletionProblem(outcome.kind, explicit);
       return;
     }
     const suffix = outcome.suffix;
@@ -838,7 +853,7 @@
     }
     completionCache.set(key, suffix);
     if (!showGhost({ text: suffix, source: "ai" })) {
-      completionNotice = t("ai.inline.cannotDisplay");
+      reportCompletionProblem("cannotDisplay", explicit);
     } else {
       recordCompletionStat(statsEndpointId, "shown", Date.now() - requestStarted);
       lastAiCandidate = { line, suffix, endpointId: endpoint?.id ?? null, model: endpoint?.model ?? null,
@@ -848,12 +863,14 @@
 
   function confirmInlineConsent() {
     const pending = inlineConsent;
+    const explicit = inlineConsentExplicit;
     inlineConsent = null;
+    inlineConsentExplicit = false;
     if (pending) {
       if (capture.peek().line === pending.line && aiCompleteAllowed && consentMatchesInput(pending) &&
         (!pending.project || !shellCwd || pending.project.cwd === shellCwd)) {
         grantCompletionConsent(completionConsent);
-        void startAiCompletion(pending);
+        void startAiCompletion(pending, explicit);
       }
       else rejectAiRequest(t("ai.inline.lineChanged"));
     }
@@ -863,6 +880,7 @@
     const pending = inlineConsent;
     if (pending && consentMatchesInput(pending)) declineCompletionConsent(completionConsent);
     inlineConsent = null;
+    inlineConsentExplicit = false;
     preferAi = false;
     notifyInfo(t("ai.inline.declined"), { source: "ai", sessionId });
   }
@@ -1847,7 +1865,7 @@
     container?.removeEventListener("keydown", onCompletionShortcut, { capture: true });
     unlisten.forEach((u) => u());
     completionHandle?.cancel();
-    if (thinkingTimer) clearTimeout(thinkingTimer);
+    stopThinkingIndicator();
     if (completionTimer) clearTimeout(completionTimer);
     ghostDecoration?.dispose();
     ghostMarker?.dispose();
@@ -1893,39 +1911,6 @@
       term?.focus();
     }}
   />
-  <!-- What the ghost text is and how to take it: a small line over the bottom of
-       the terminal, visible only while a suggestion is up or the AI is asked. -->
-  {#if completionThinkingVisible || ghost || completionNotice}
-    <div
-      class="pointer-events-none absolute inset-x-3 bottom-1 z-10 flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded bg-panel-alt/90 px-1.5 py-0.5 text-meta text-muted shadow-sm"
-      data-testid="ai-inline-hint"
-    >
-      {#if completionThinkingVisible}
-        <span class="flex items-center gap-1 text-accent">
-          <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-accent"></span>
-          {t("ai.inline.thinking")}
-        </span>
-      {:else if ghost}
-        <span><span class="text-accent">→</span> {t("ai.inline.hintAccept")}</span>
-        <span><span class="text-accent">Esc</span> {t("ai.inline.hintDismiss")}</span>
-        {#if ghost.source !== "ai"}
-          <button
-            type="button"
-            class="pointer-events-auto rounded px-1 hover:bg-edge hover:text-text"
-            aria-label={t("ai.inline.askNow")}
-            onmousedown={(e) => e.preventDefault()}
-            onclick={requestAiGhost}
-          ><span class="text-accent">Ctrl+Shift+Space</span> {t("ai.inline.askNow")}</button>
-        {/if}
-        <span class="ml-auto">
-          {ghost.source === "history" ? t("ai.inline.sourceHistory") :
-            ghost.source === "files" ? t("ai.inline.sourceFiles") : t("ai.inline.sourceAi")}
-        </span>
-      {:else if completionNotice}
-        <span>{completionNotice}</span>
-      {/if}
-    </div>
-  {/if}
   <!-- Structured JSON log view (Phase 10). The Raw ↔ Table switch lives in the
        session bar above the terminal (+page.svelte), not floating over it. -->
   {#if structured}
