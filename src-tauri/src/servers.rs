@@ -192,10 +192,11 @@ mod tests {
 }
 
 #[tauri::command]
-pub fn update_server(
+pub async fn update_server(
+    app: tauri::AppHandle,
     id: String,
     profile: NewServerProfile,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> AppResult<ServerProfile> {
     let gone;
     let snapshot = {
@@ -239,10 +240,14 @@ pub fn update_server(
             "a removed login's saved passwords were not removed from the keychain",
         );
     }
-    snapshot
+    let saved = snapshot
         .into_iter()
         .find(|s| s.id == id)
-        .ok_or(AppError::UnknownServer)
+        .ok_or(AppError::UnknownServer)?;
+    // The rules this profile now carries reach the server's live sessions
+    // (ADR 0088): the form's road to them, `set_server_forwards` is the panel's.
+    crate::fwd::sync_server(&app, &state, &id, &saved.forwards).await;
+    Ok(saved)
 }
 
 /// Add a login to a server — a user typed for one connection and kept with

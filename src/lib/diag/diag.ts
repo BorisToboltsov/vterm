@@ -164,6 +164,11 @@ export const DIAG_CODES = [
   "group-edit",
   "group-edit-not-written",
   "group-edit-stopped",
+  // Port forwarding (ADR 0088): a rule rose, stopped, or could not.
+  "fwd-start",
+  "fwd-stop",
+  "fwd-bind-failed",
+  "fwd-server-refused",
 ] as const;
 
 export type DiagCode = (typeof DIAG_CODES)[number];

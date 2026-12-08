@@ -55,7 +55,7 @@ const FLUSH_WAIT: Duration = Duration::from_secs(2);
 /// The parts of the app an event comes from: the journal's sources
 /// (`notifications/journal.ts`, `JOURNAL_SOURCES`), `app` and `storage` —
 /// mirrored by `DIAG_SOURCES` in `diag/diag.ts` (gate `diag.guard`).
-pub const SOURCES: [&str; 22] = [
+pub const SOURCES: [&str; 23] = [
     "connection",
     "terminal",
     "files",
@@ -76,6 +76,8 @@ pub const SOURCES: [&str; 22] = [
     "settings",
     "update",
     "windows",
+    // Port forwarding over the session's SSH connection (ADR 0088).
+    "fwd",
     "app",
     "storage",
 ];

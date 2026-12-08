@@ -1,0 +1,34 @@
+# Disposable forwarding-enabled sshd for the port-forwarding live tests
+# (ADR 0088). The main ssh stand forwards nothing on purpose (ssh/noforward.conf);
+# these tests are about the tunnels themselves.
+#
+#   docker compose -f e2e/docker-compose.fwd.yml up -d
+#   cargo test --manifest-path src-tauri/Cargo.toml --lib fwd::live -- --ignored
+#   docker compose -f e2e/docker-compose.fwd.yml down
+#
+# The password is in this file, so the port is on 127.0.0.1 alone (gate:
+# stands.guard) and the server's own listeners stay on its loopback
+# (fwd/forward.conf: GatewayPorts no).
+
+services:
+  ssh:
+    image: lscr.io/linuxserver/openssh-server:latest
+    container_name: vterm-test-fwd
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+      - PASSWORD_ACCESS=true
+      - USER_NAME=tester
+      - USER_PASSWORD=testpass
+      - SUDO_ACCESS=false
+    ports:
+      - "127.0.0.1:2224:2222"
+    volumes:
+      - type: bind
+        source: ./fwd/forward.conf
+        target: /config/sshd/sshd_config.d/forward.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped

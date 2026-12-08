@@ -134,6 +134,12 @@ struct ClientHandler {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
+    /// Where a `Remote` forwarding rule's server-side connections go (ADR
+    /// 0088); `None` on a jump host's handler — it forwards nothing. Built
+    /// before the connection, shared with the session it becomes.
+    fwd: Option<Arc<crate::fwd::Inbound>>,
+    /// The session this handler's connection becomes — names its diag events.
+    fwd_sid: String,
 }
 
 /// Fingerprint to pin for a presented host key, or `None` to reject it.
@@ -198,6 +204,51 @@ impl client::Handler for ClientHandler {
         };
         Ok(trusted)
     }
+
+    /// A connection the server handed back through a `Remote` forwarding rule
+    /// (ADR 0088): its destination is where that rule said, and the relay goes
+    /// to it on this machine. A port no rule owns is declined — dropping the
+    /// reply is russh's "administratively prohibited".
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let sid = self.fwd_sid.clone();
+        match self
+            .fwd
+            .as_ref()
+            .and_then(|inbound| inbound.dest_for(connected_port))
+        {
+            Some((host, port)) => {
+                reply.accept().await;
+                tracing::debug!(
+                    source = "fwd",
+                    sid,
+                    port = connected_port,
+                    from = originator_address,
+                    "a reverse rule's connection came back from the server"
+                );
+                tokio::spawn(crate::fwd::relay_inbound(channel, host, port, sid));
+            }
+            None => {
+                tracing::debug!(
+                    source = "fwd",
+                    sid,
+                    port = connected_port,
+                    bound = connected_address,
+                    "the server handed back a connection no rule owns: declined"
+                );
+                drop(reply);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A live SSH session: the channel write half plus the handles that must stay
@@ -220,6 +271,9 @@ pub struct SshSession {
     /// The proxy/jump host connection, when this session is tunneled through one.
     /// Held only to keep it alive — dropping it closes the underlying tunnel.
     _proxy_handle: Option<Handle<ClientHandler>>,
+    /// Where this session's `Remote` rules' server-side connections go (ADR
+    /// 0088) — the same map its `ClientHandler` holds.
+    inbound: Arc<crate::fwd::Inbound>,
 }
 
 impl SshSession {
@@ -602,6 +656,37 @@ impl SshSession {
         if let Some(r) = self.recorder.locked().as_mut() {
             r.output(data);
         }
+    }
+
+    /// The `Remote` rules' destinations on this machine (ADR 0088): where the
+    /// `ClientHandler` sends the connections the server hands back.
+    pub fn inbound(&self) -> &Arc<crate::fwd::Inbound> {
+        &self.inbound
+    }
+
+    /// Ask the server to listen for a `Remote` rule (`tcpip-forward`, ADR
+    /// 0088). Answered in time like every channel step; a refusal carries the
+    /// rule's failure, not the session's.
+    pub(crate) async fn forward_listen(&self, bind: &str, port: u16) -> AppResult<()> {
+        answered(
+            self.handle.tcpip_forward(bind.to_string(), u32::from(port)),
+            &format!("forward {bind}:{port} refused"),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Take the server's listener for a `Remote` rule back (`cancel-tcpip-forward`).
+    /// Its failure is only said: the connection is going or gone anyway.
+    pub(crate) async fn forward_cancel(&self, bind: &str, port: u16) {
+        answered(
+            self.handle
+                .cancel_tcpip_forward(bind.to_string(), u32::from(port)),
+            &format!("forward {bind}:{port} was not cancelled"),
+        )
+        .await
+        .map(|_| ())
+        .log_debug("fwd", "cancelling the server's listener said no");
     }
 }
 
@@ -1159,10 +1244,16 @@ pub async fn connect(
         ..Default::default()
     });
 
+    // Built before the connection so the handler (which russh owns from here
+    // on) and the session it becomes share one map of where a `Remote` rule's
+    // server-side connections go (ADR 0088).
+    let inbound = Arc::new(crate::fwd::Inbound::default());
     let handler = ClientHandler {
         host: host.to_string(),
         port,
         policy: opts.host_key_policy,
+        fwd: Some(inbound.clone()),
+        fwd_sid: session_id.clone(),
     };
     tracing::info!(
         source = "connection",
@@ -1203,6 +1294,8 @@ pub async fn connect(
                 host: p.host.clone(),
                 port: p.port,
                 policy: opts.host_key_policy,
+                fwd: None, // the jump host forwards nothing of its own
+                fwd_sid: String::new(),
             };
             let mut jump = timeout(
                 connect_timeout,
@@ -1376,6 +1469,7 @@ pub async fn connect(
         recorder,
         gate,
         _proxy_handle: proxy_handle,
+        inbound,
     })
 }
 

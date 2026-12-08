@@ -188,6 +188,12 @@ pub fn valid_remote_bind(addr: &str) -> bool {
     addr == "127.0.0.1" || addr == "0.0.0.0"
 }
 
+/// The bind a `Remote` rule asks the server to take: its own `remote_bind`, or
+/// the server's loopback when it never said.
+pub fn remote_bind_of(rule: &ForwardRule) -> &str {
+    rule.remote_bind.as_deref().unwrap_or("127.0.0.1")
+}
+
 /// The forwarding rules the form or the panel sends, as they will be saved.
 /// Refused: a bad or doubled id, two rules opening the same port on the same
 /// side, a bad `Remote` bind, an empty `Local` destination host.

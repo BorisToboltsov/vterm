@@ -124,6 +124,28 @@ impl AppState {
             .find(|s| s.id == server_id)
             .cloned()
     }
+
+    /// The live SSH sessions of one server — its tabs in every window: where a
+    /// profile edit has to land (ADR 0088's `fwd::sync_server`).
+    pub(crate) async fn sessions_of_server(
+        &self,
+        server_id: &str,
+    ) -> Vec<(String, Arc<SshSession>)> {
+        // The sid list first, dropping the std mutex before the async one: a
+        // guard held over an await makes the future unsendable.
+        let sids: Vec<String> = {
+            let servers = self.session_servers.locked();
+            servers
+                .iter()
+                .filter(|(_, srv)| srv == &server_id)
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        };
+        let live = self.sessions.lock().await;
+        sids.into_iter()
+            .filter_map(|sid| live.get(&sid).map(|s| (sid, s.clone())))
+            .collect()
+    }
 }
 
 /// (uid→name, gid→name) maps resolved from passwd/group for one session.
@@ -184,6 +206,16 @@ pub(crate) async fn end_session(app: &AppHandle, session_id: &str) {
         );
     }
     dbs.into_iter().for_each(db::let_go);
+    // And its forwarding rules (ADR 0088): they have no life of their own.
+    let rules = app.state::<fwd::Forwards>().close_session(session_id);
+    if rules > 0 {
+        tracing::info!(
+            source = "fwd",
+            sid = session_id,
+            rules,
+            "forwarding rules stopped with the session"
+        );
+    }
     // So does its sync run, between two files (v1.36: the run is the backend's,
     // no window's teardown stops it any more).
     let run = state.sync_runs.locked().remove(session_id);
@@ -392,6 +424,7 @@ pub fn run() {
         .manage(transfers::Jobs::default())
         .manage(lsp::Lsps::default())
         .manage(db::Dbs::default())
+        .manage(fwd::Forwards::default())
         // Read before any window asks: a journal that does not parse is
         // quarantined in time for the main window to be told.
         .manage(journal::Journal::load())
@@ -502,6 +535,10 @@ pub fn run() {
             commands::db::db_apply,
             commands::db::db_cancel,
             commands::db::db_close,
+            commands::fwd::fwd_list,
+            commands::fwd::fwd_start,
+            commands::fwd::fwd_stop,
+            commands::fwd::set_server_forwards,
             commands::sftp::nginx_config_files,
             commands::sftp::server_tools_status,
             commands::sftp::run_tool_install,
