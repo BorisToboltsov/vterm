@@ -34,4 +34,16 @@ describe("TerminalPasteDialog", () => {
     });
     expect(screen.queryByRole("radio", { name: /Continue with/i })).toBeNull();
   });
+
+  it("reviews an AI block only as one non-executing line", async () => {
+    const onpaste = vi.fn();
+    render(TerminalPasteDialog, {
+      props: { open: true, text: "echo one\necho two", singleLineOnly: true, onpaste },
+    });
+    expect(screen.queryByRole("radio", { name: /Keep the block/i })).toBeNull();
+    expect(screen.queryByRole("radio", { name: /Continue with/i })).toBeNull();
+    expect(screen.getByTestId("paste-preview").textContent).toBe("echo one echo two");
+    await userEvent.click(screen.getByRole("button", { name: "Paste" }));
+    expect(onpaste).toHaveBeenCalledWith("echo one echo two");
+  });
 });
