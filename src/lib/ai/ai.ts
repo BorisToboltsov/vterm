@@ -77,6 +77,18 @@ export const AI_PROMPT_KINDS: AiPromptKind[] = [
   "commit",
 ];
 
+/** Inline command completion in the terminal (v1.37). */
+export type AiInlineComplete = "off" | "history" | "ai" | "both";
+export const AI_INLINE_COMPLETE_MODES: AiInlineComplete[] = ["off", "history", "ai", "both"];
+
+/** What the AI completion may send with the typed line. */
+export type AiInlineCompleteContext = "line" | "line+tail" | "line+project" | "line+tail+project";
+export const AI_INLINE_COMPLETE_CONTEXTS: AiInlineCompleteContext[] = ["line", "line+tail", "line+project", "line+tail+project"];
+
+/** Where "Ask AI" opens: the terminal overlay or the AI dock. */
+export type AiAskTarget = "overlay" | "dock";
+export const AI_ASK_TARGETS: AiAskTarget[] = ["overlay", "dock"];
+
 /** One named, editable system prompt. Per-server selection lives on the server
  *  profile (`chatPromptId`), so a prompt itself carries no server link. */
 export interface AiPrompt {
@@ -129,6 +141,23 @@ export interface AiSettings {
    *  language: a Russian UI with English answers is a real preference (replies get
    *  pasted into tickets and greped next to logs). */
   replyLanguage: AiReplyLanguage;
+  /** Inline command completion (v1.37): local history, AI, or both. `off` = none. */
+  inlineComplete: AiInlineComplete;
+  /** What the AI completion sends: the typed line alone, or the line plus a
+   *  bounded tail of terminal output (redacted). Default is the richer one. */
+  inlineCompleteContext: AiInlineCompleteContext;
+  /** The endpoint inline completion uses. `null` = the active chat endpoint;
+   *  a fast/local model can serve suggestions while the chat uses another one. */
+  inlineCompleteEndpointId: string | null;
+  /** Whether AI completion may run on a prod server. Off by default: the typed
+   *  line and the output tail still leave the machine, even though a suggestion
+   *  never executes on its own. */
+  inlineCompleteOnProd: boolean;
+  /** What the "Ask AI" button / context menu opens: the terminal overlay or the
+   *  AI dock. Focus mode (docks hidden) always uses the overlay. */
+  askTarget: AiAskTarget;
+  /** Whether `?` at an empty prompt opens the quick-ask overlay. */
+  askPrefix: boolean;
 }
 
 /** Caps on the user's custom confirm-patterns list (guards against junk/DoS). */
@@ -341,6 +370,12 @@ export function defaultAiSettings(): AiSettings {
     historyLimit: DEFAULT_HISTORY_LIMIT,
     historyCharCap: DEFAULT_HISTORY_CHAR_CAP,
     replyLanguage: "auto",
+    inlineComplete: "both",
+    inlineCompleteContext: "line+tail",
+    inlineCompleteEndpointId: null,
+    inlineCompleteOnProd: false,
+    askTarget: "overlay",
+    askPrefix: true,
   };
 }
 
@@ -540,6 +575,23 @@ export function sanitizeAiSettings(raw: unknown): AiSettings {
     replyLanguage: AI_REPLY_LANGUAGES.includes(r.replyLanguage as AiReplyLanguage)
       ? (r.replyLanguage as AiReplyLanguage)
       : d.replyLanguage,
+    inlineComplete: AI_INLINE_COMPLETE_MODES.includes(r.inlineComplete as AiInlineComplete)
+      ? (r.inlineComplete as AiInlineComplete)
+      : d.inlineComplete,
+    inlineCompleteContext: AI_INLINE_COMPLETE_CONTEXTS.includes(
+      r.inlineCompleteContext as AiInlineCompleteContext,
+    )
+      ? (r.inlineCompleteContext as AiInlineCompleteContext)
+      : d.inlineCompleteContext,
+    inlineCompleteEndpointId:
+      typeof r.inlineCompleteEndpointId === "string" && ids.has(r.inlineCompleteEndpointId)
+        ? r.inlineCompleteEndpointId
+        : null,
+    inlineCompleteOnProd: r.inlineCompleteOnProd === true,
+    askTarget: AI_ASK_TARGETS.includes(r.askTarget as AiAskTarget)
+      ? (r.askTarget as AiAskTarget)
+      : d.askTarget,
+    askPrefix: typeof r.askPrefix === "boolean" ? r.askPrefix : d.askPrefix,
   };
 }
 
@@ -666,15 +718,35 @@ export function aiReady(s: AiSettings): boolean {
   return s.enabled && activeEndpoint(s) !== null;
 }
 
-/** Build the backend chat request from settings + conversation, or null when not ready. */
-export function buildChatRequest(
+/**
+ * The endpoint inline completion uses: the one chosen for that role, else the
+ * active chat endpoint. Unlike {@link activeEndpoint} it does not require the
+ * chat to be configured — a fast local model can serve suggestions while the
+ * chat has no endpoint at all. The master switch is checked by
+ * {@link completionReady}.
+ */
+export function completionEndpoint(s: AiSettings): AiEndpoint | null {
+  const chosen = s.inlineCompleteEndpointId
+    ? (s.endpoints.find((e) => e.id === s.inlineCompleteEndpointId) ?? null)
+    : null;
+  return chosen ?? activeEndpoint(s);
+}
+
+/** Whether an inline completion can be sent at all (enabled + a usable endpoint). */
+export function completionReady(s: AiSettings): boolean {
+  const ep = completionEndpoint(s);
+  return s.enabled && ep !== null && ep.model.trim() !== "";
+}
+
+/** Build the backend chat request for one endpoint, or null when it has no model. */
+function requestForEndpoint(
+  ep: AiEndpoint,
   s: AiSettings,
   streamId: string,
   messages: AiChatMessage[],
   system?: string,
 ): AiChatRequest | null {
-  const ep = activeEndpoint(s);
-  if (!ep) return null;
+  if (!ep.model.trim()) return null;
   // The endpoint's base prompt is a model-wide preamble; the kind-specific prompt
   // (chat/runbook/…) appends to it.
   const base = (ep.basePrompt ?? "").trim();
@@ -697,4 +769,34 @@ export function buildChatRequest(
     params: parseParams(ep.params) ?? undefined,
     timeoutSecs: ep.timeoutSec ?? DEFAULT_AI_TIMEOUT_SEC,
   };
+}
+
+/** Build the backend chat request from settings + conversation, or null when not ready. */
+export function buildChatRequest(
+  s: AiSettings,
+  streamId: string,
+  messages: AiChatMessage[],
+  system?: string,
+): AiChatRequest | null {
+  const ep = activeEndpoint(s);
+  if (!ep) return null;
+  return requestForEndpoint(ep, s, streamId, messages, system);
+}
+
+/**
+ * Build a chat request for a specific endpoint — the inline completion's own
+ * choice. `null` for the endpoint id means the active chat one; a chosen
+ * endpoint with no model yields null, like the active one would.
+ */
+export function buildChatRequestFor(
+  s: AiSettings,
+  endpointId: string | null,
+  streamId: string,
+  messages: AiChatMessage[],
+  system?: string,
+): AiChatRequest | null {
+  const ep = endpointId
+    ? (s.endpoints.find((e) => e.id === endpointId) ?? null)
+    : activeEndpoint(s);
+  return ep ? requestForEndpoint(ep, s, streamId, messages, system) : null;
 }

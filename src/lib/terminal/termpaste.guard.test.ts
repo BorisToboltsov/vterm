@@ -47,6 +47,15 @@ export function multilineChoiceViolations(src: string): string[] {
   if (!/TerminalPasteDialog/.test(clean) || !/onpaste=\{finishPaste\}/.test(clean)) {
     out.push("the reviewed representation is not returned to the terminal");
   }
+  const externalStart = clean.indexOf("export function pasteText(");
+  const externalEnd = clean.indexOf("\n  }", externalStart);
+  const externalBody = clean.slice(externalStart, externalEnd);
+  if (externalStart < 0 || !/isMultilinePaste\(text\)/.test(externalBody) || !/pendingPaste\s*=\s*text/.test(externalBody)) {
+    out.push("a multi-line external paste skips the choice dialog");
+  }
+  if (!/singleLineOnly=\{safePaste\}/.test(clean) || !/transformTerminalPaste\(text, "single"\)/.test(clean)) {
+    out.push("an AI paste can send line breaks to an unbracketed shell");
+  }
   return out;
 }
 
@@ -76,12 +85,30 @@ describe("terminal paste guard", () => {
   });
 
   it("catches the old direct multi-line paste", () => {
-    const src = readFileSync(join(SRC, "lib", "terminal", "Terminal.svelte"), "utf8").replace(
-      "if (isMultilinePaste(text)) pendingPaste = text;",
-      "if (isMultilinePaste(text)) term?.paste(text);",
+    const src = readFileSync(join(SRC, "lib", "terminal", "Terminal.svelte"), "utf8");
+    const start = src.indexOf("async function paste()");
+    const mutated = src.slice(0, start) + src.slice(start).replace(
+      "if (isMultilinePaste(text)) {", "if (false) {",
     );
-    expect(multilineChoiceViolations(src)).toContain(
+    expect(multilineChoiceViolations(mutated)).toContain(
       "a multi-line clipboard paste does not open the choice dialog",
     );
+  });
+
+  it("catches an external paste that bypasses review", () => {
+    const src = readFileSync(join(SRC, "lib", "terminal", "Terminal.svelte"), "utf8");
+    const start = src.indexOf("export function pasteText(");
+    const mutated = src.slice(0, start) + src.slice(start).replace(
+      "if (isMultilinePaste(text)) {", "if (false) {",
+    );
+    expect(multilineChoiceViolations(mutated)).toContain("a multi-line external paste skips the choice dialog");
+  });
+
+  it("routes AI insertions through single-line review", () => {
+    const src = readFileSync(join(SRC, "routes", "+page.svelte"), "utf8");
+    const start = src.indexOf("function insertAiCommand(");
+    const body = src.slice(start, src.indexOf("\n  }", start));
+    expect(body).toMatch(/pasteText\?\.\(text, true\)/);
+    expect(body.replace("pasteText?.(text, true)", "pasteText?.(text)")).not.toMatch(/pasteText\?\.\(text, true\)/);
   });
 });

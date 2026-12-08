@@ -16,6 +16,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { aiChat, cancelAiChat, aiExec, writeToTerminal, annotateRecording } from "../api";
 import { buildChatRequest, type AiSettings, type AiExecMode, type AiUsage } from "../ai/ai";
 import { withContext, type ContextTiers } from "../ai/aicontext";
+import { clearCompletionConsent } from "../ai/aicomplete";
 import { settings } from "../settings/settings.svelte";
 import { toTerminalInput, auditLabel } from "../ai/aiexec";
 import { nextCommand, buildFeedback, isDangerousCommand } from "../ai/aidialog";
@@ -234,6 +235,8 @@ export function restoreChat(sessionId: string, messages: AiChatItem[]): void {
 
 /** Drop a session's conversation entirely (its tab was closed). */
 export function removeChat(sessionId: string): void {
+  // The inline-completion consent is session state too: the tab is gone.
+  clearCompletionConsent(sessionId);
   stopStream(sessionId);
   if (!aiChatState.map[sessionId]) return;
   const next = { ...aiChatState.map };

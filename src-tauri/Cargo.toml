@@ -97,7 +97,7 @@ rand = "0.10"
 # we read CPU/RAM/swap/disk/net/processes/temperatures through `sysinfo`. Pure local
 # syscalls — no network — so the offline invariant stays intact. Default features
 # (system/disk/network/component/user) are exactly what the collector needs.
-sysinfo = "0.39"
+sysinfo = "0.40"
 
 # Text-encoding support for the config editor (Phase 39). Windows config files are
 # routinely UTF-16LE (PowerShell redirects, many .ini) or a legacy ANSI codepage

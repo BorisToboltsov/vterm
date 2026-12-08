@@ -99,7 +99,11 @@ export function mergeCommands(...lists: string[][]): string[] {
  * /Ctrl-G (cancel). Escape sequences (arrows, Home/End) and Tab / Ctrl-A / Ctrl-E
  * mark the line "dirty" so it's dropped rather than captured wrong.
  */
-export function createCommandCapture(): { feed(data: string): string[] } {
+export function createCommandCapture(): {
+  feed(data: string): string[];
+  /** The line typed so far, and whether it is still trustworthy (see `feed`). */
+  peek(): { line: string; dirty: boolean };
+} {
   let buf = "";
   let dirty = false;
   // Escape-sequence tracking so cursor keys don't land in the buffer.
@@ -145,5 +149,9 @@ export function createCommandCapture(): { feed(data: string): string[] } {
     return emitted;
   }
 
-  return { feed };
+  return {
+    feed,
+    // A copy of the reducer's state: the caller must not be able to edit it.
+    peek: () => ({ line: buf, dirty }),
+  };
 }

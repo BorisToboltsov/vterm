@@ -1,4 +1,5 @@
 //! Offline replacement worker. Runs from a copy, before WebView/single-instance.
+use crate::diag::Logged;
 use crate::update_protocol::{self as protocol, Kind};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,7 +80,8 @@ fn remove(path: &Path) -> Result<(), String> {
 
 pub fn identity(pid: u32) -> Option<u64> {
     let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
+    let mut system =
+        sysinfo::System::new().log_warn("update", "the process table was not opened")?;
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid).map(|p| p.start_time())
 }

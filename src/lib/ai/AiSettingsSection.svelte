@@ -17,6 +17,8 @@
     HISTORY_CHAR_CAP_RANGE,
     defaultPrompt,
     resolvePromptContent,
+    completionReady,
+    completionEndpoint,
     AI_PROMPT_KINDS,
     type AiProvider,
     type AiPromptKind,
@@ -37,6 +39,12 @@
   import ConfirmDialog from "../ui/ConfirmDialog.svelte";
   import { t, availableLocales } from "../i18n";
   import type { MessageKey } from "../i18n/messages";
+  import { completionStatsFor, resetCompletionStats } from "./completionstats.svelte";
+
+  const completionStatsId = $derived(completionEndpoint(settings.ai)?.id ?? null);
+  const completionStats = $derived(completionStatsFor(completionStatsId));
+  const completionSettled = $derived(completionStats.shown + completionStats.empty + completionStats.failed + completionStats.invalid);
+  const completionAverageMs = $derived(completionSettled ? Math.round(completionStats.totalMs / completionSettled) : 0);
 
   // Collapsible prompt sections (whole section + per kind).
   let promptsOpen = $state(false);
@@ -240,6 +248,9 @@
     if (settings.ai.activeEndpointId === id) {
       settings.ai.activeEndpointId = settings.ai.endpoints[0]?.id ?? null;
     }
+    if (settings.ai.inlineCompleteEndpointId === id) {
+      settings.ai.inlineCompleteEndpointId = null;
+    }
     deleteId = null;
   }
 
@@ -294,6 +305,13 @@
           {providerShort(ep.provider)}
         </span>
         <span class="truncate font-mono text-meta text-muted">{ep.model}</span>
+        {#if settings.ai.inlineCompleteEndpointId === ep.id}
+          <span
+            class="shrink-0 rounded-full bg-accent/15 px-1.5 py-0.5 text-caption text-accent"
+            use:tooltip={t("settings.aiInlineCompletionUse")}
+            >✦</span
+          >
+        {/if}
         <span class="ml-auto"></span>
         {#if checkResult[ep.id]?.ok}
           <span class="shrink-0 text-meta text-muted">
@@ -353,6 +371,28 @@
               checked={ai.activeEndpointId === ep.id}
               onchange={() => (settings.ai.activeEndpointId = ep.id)}
             />
+
+            <span class="text-caption text-muted">{t("settings.aiInlineCompletion")}</span>
+            <label class="flex items-center gap-2 text-xs text-muted">
+              <input
+                type="checkbox"
+                data-testid={`ai-inline-endpoint-${ep.id}`}
+                checked={settings.ai.inlineCompleteEndpointId === ep.id}
+                onchange={() =>
+                  (settings.ai.inlineCompleteEndpointId =
+                    settings.ai.inlineCompleteEndpointId === ep.id ? null : ep.id)}
+              />
+              <span
+                >{t("settings.aiInlineCompletionUse")}<InfoHint
+                  text={t("settings.aiInlineCompletionHint")}
+                /></span
+              >
+              {#if settings.ai.inlineCompleteEndpointId === ep.id && !ep.model.trim()}
+                <span class="text-caption text-warn" data-testid="ai-inline-endpoint-no-model">
+                  {t("settings.aiInlineEndpointNoModel")}
+                </span>
+              {/if}
+            </label>
 
             <span class="text-caption text-muted">{t("settings.aiName")}</span>
             <div class="flex gap-2">
@@ -637,6 +677,64 @@
 <label class="mt-1 flex items-center gap-2 text-xs text-muted">
   <input type="checkbox" bind:checked={settings.ai.includeMetadata} />
   {t("settings.aiIncludeMetadata")}
+</label>
+
+<!-- Inline completion in the terminal (v1.37) and where "Ask AI" opens. -->
+<div class="mt-3 flex items-center gap-1 text-xs text-muted">
+  {t("settings.aiInline")}<InfoHint text={t("settings.aiInlineHint")} />
+</div>
+<label class="mt-1 block text-xs text-muted">
+  <span class="flex items-center gap-1">{t("settings.aiInlineMode")}</span>
+  <select class="mt-1 {inputCls}" bind:value={settings.ai.inlineComplete}>
+    <option value="off">{t("settings.aiInlineOff")}</option>
+    <option value="history">{t("settings.aiInlineHistory")}</option>
+    <option value="ai">{t("settings.aiInlineAi")}</option>
+    <option value="both">{t("settings.aiInlineBoth")}</option>
+  </select>
+  {#if (settings.ai.inlineComplete === "ai" || settings.ai.inlineComplete === "both") && !completionReady(settings.ai)}
+    <p class="mt-1 text-caption text-warn" data-testid="ai-inline-needs-ai">
+      {t("settings.aiInlineNeedsAi")}
+    </p>
+  {/if}
+  <p class="mt-1 text-caption text-muted">{t("settings.aiInlineShortcut")}</p>
+</label>
+<p class="mt-1 text-caption text-muted">{t("settings.aiInlineCompletionFallback")}</p>
+<label class="mt-1 block text-xs text-muted">
+  <span class="flex items-center gap-1">{t("settings.aiInlineContext")}</span>
+  <select class="mt-1 {inputCls}" bind:value={settings.ai.inlineCompleteContext}>
+    <option value="line">{t("settings.aiInlineContextLine")}</option>
+    <option value="line+tail">{t("settings.aiInlineContextTail", { count: "20" })}</option>
+    <option value="line+project">{t("settings.aiInlineContextProject")}</option>
+    <option value="line+tail+project">{t("settings.aiInlineContextTailProject", { count: "20" })}</option>
+  </select>
+</label>
+<div class="mt-1 flex items-center gap-2 text-caption text-muted">
+  <span>{t("settings.aiInlineStats", {
+    requests: String(completionStats.requests),
+    shown: String(completionStats.shown),
+    accepted: String(completionStats.accepted),
+    canceled: String(completionStats.canceled),
+    ms: String(completionAverageMs),
+  })}</span>
+  <button type="button" class="underline hover:text-text" onclick={() => resetCompletionStats(completionStatsId)}>
+    {t("settings.aiInlineStatsReset")}
+  </button>
+</div>
+<label class="mt-1 flex items-center gap-2 text-xs text-muted">
+  <input type="checkbox" bind:checked={settings.ai.inlineCompleteOnProd} />
+  <span>{t("settings.aiInlineProd")}<InfoHint text={t("settings.aiInlineProdHint")} /></span>
+</label>
+<label class="mt-2 block text-xs text-muted">
+  <span class="flex items-center gap-1">{t("settings.aiAskTarget")}</span>
+  <select class="mt-1 {inputCls}" bind:value={settings.ai.askTarget}>
+    <option value="overlay">{t("settings.aiAskTargetOverlay")}</option>
+    <option value="dock">{t("settings.aiAskTargetDock")}</option>
+  </select>
+  <span class="mt-1 block text-caption text-muted">{t("settings.aiAskTargetHint")}</span>
+</label>
+<label class="mt-1 flex items-center gap-2 text-xs text-muted">
+  <input type="checkbox" bind:checked={settings.ai.askPrefix} />
+  <span>{t("settings.aiAskPrefix")}<InfoHint text={t("settings.aiAskPrefixHint")} /></span>
 </label>
 
 <!-- History caps (Phase 40). Before this, every turn replayed the whole
