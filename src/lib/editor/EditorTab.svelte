@@ -48,6 +48,7 @@
   import { loadLanguage } from "./editorlangs";
   import { editorTheme } from "./cmtheme";
   import { cspNonceExtension } from "./cspnonce";
+  import { handleEditorSaveShortcut } from "./editorsave";
   import { readClipboard, writeClipboard } from "../app/clipboard";
   import { activeTerminalTheme, settings } from "../settings/settings.svelte";
   import { setEditorContent, type EditorDoc } from "../stores/workspaces.svelte";
@@ -140,7 +141,7 @@
     doc: EditorDoc;
     /** True while a save is in flight (disables the button). */
     saving?: boolean;
-    /** Invoked by the Save button / Ctrl+S. */
+    /** Writes this file through the normal save flow (including its diff and access checks). */
     onsave?: () => void;
     onCheckSudo?: () => void;
     onSaveWithSudo?: () => void;
@@ -489,6 +490,7 @@
 
   // Formatting (ADR 0076): the project's tool where the file lives, or a built-in.
   let formatting = $state(false);
+  let savePreparing = $state(false);
   let formatMenu = $state<OpenMenu | null>(null);
   const formatters = $derived(formattersFor(doc.lang.kind));
   const fixer = $derived(fixerFor(doc.lang.kind));
@@ -603,9 +605,18 @@
 
   /** Save — formatted first when «format on save» is on. */
   async function saveNow() {
-    if (doc.readOnly) return;
-    if (settings.editor.formatOnSave && doc.content !== doc.baseContent) await formatBuffer({ onSave: true });
-    onsave?.();
+    if (doc.readOnly || saving || savePreparing || sudoRefused || doc.content === doc.baseContent) return;
+    savePreparing = true;
+    try {
+      if (settings.editor.formatOnSave) await formatBuffer({ onSave: true });
+      onsave?.();
+    } finally {
+      savePreparing = false;
+    }
+  }
+
+  function onSaveKey(e: KeyboardEvent) {
+    handleEditorSaveShortcut(e, () => void saveNow());
   }
 
   // Custom merge-chunk controls for the git inline diff. The buffer IS the
@@ -942,11 +953,6 @@
     return [lintGutter(), which];
   }
 
-  function triggerSave(): boolean {
-    void saveNow();
-    return true;
-  }
-
   // CodeMirror lives in a contenteditable, so the global input clipboard handler
   // skips it; and on WKWebView (no Edit menu) the native copy/paste accelerators
   // are absent. Wire Cmd/Ctrl+C/X/V to the backend clipboard (clipboard.ts), as
@@ -1029,10 +1035,9 @@
         jobLineTheme,
         lintC.of(lintExt()),
         themeC.of(editorTheme(activeTerminalTheme())),
-        // Mod+S saves; Mod+C/X/V use the backend clipboard. These sit before the
-        // default keymap so they win.
+        // The editor body owns Ctrl/Cmd+S, including focus in its toolbar or
+        // preview. Mod+C/X/V use the backend clipboard before the default keymap.
         keymap.of([
-          { key: "Mod-s", preventDefault: true, run: triggerSave },
           { key: "Mod-c", run: cmCopy },
           { key: "Mod-x", run: cmCut },
           { key: "Mod-v", run: cmPaste },
@@ -1145,7 +1150,7 @@
   );
 </script>
 
-<div class="flex h-full flex-col">
+<div class="flex h-full flex-col" role="presentation" onkeydown={onSaveKey}>
   <!-- Editor toolbar: path, language, read-only / dirty state, Save. -->
   <div class="relative flex items-center gap-2 border-b border-edge px-2 py-1 text-xs">
     <Icon name="file" size={13} class="shrink-0 text-muted" />
@@ -1375,8 +1380,8 @@
           class="flex items-center gap-1 rounded px-2 py-0.5 text-muted hover:bg-edge hover:text-text disabled:opacity-40"
           use:tooltip={t("editor.save")}
           aria-label={t("editor.save")}
-          disabled={doc.readOnly || saving || doc.content === doc.baseContent}
-          onclick={() => onsave?.()}
+          disabled={doc.readOnly || saving || savePreparing || doc.content === doc.baseContent}
+          onclick={() => void saveNow()}
         >
           <Icon name="save" size={13} />
           {t("editor.save")}
