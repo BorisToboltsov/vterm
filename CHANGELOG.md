@@ -12,6 +12,9 @@
 
 ### Исправлено
 
+- Хвостовые бампи (#234, #236, #225, #209): `sha2` 0.11.3, `russh` 0.65.1, полная группа
+  codemirror (view 6.44.2 и семейство — дедупликацией лока, без двойных экземпляров пакетов),
+  `vite` 8.4.1, `svelte-check` 4.7.9, `@types/node` 26.6.11.
 - Доведены зависимостей, чьи Dependabot-PR зависли без ребейса (#207, #213, #215, #217): патчи
   `rand`/`regex`/`zeroize`, codemirror lint и lsp-client, build-инструменты (vite 8.3.8,
   tailwindcss, svelte-check, types) и JS-сторона tauri (api 2.12.5, cli 2.12.6) — версии пинуются
