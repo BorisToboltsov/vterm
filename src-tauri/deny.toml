@@ -23,6 +23,13 @@
 
 [advisories]
 version = 2
+# cargo-deny 0.21 (PR#924) narrowed `unmaintained` advisories to direct workspace
+# dependencies by default; every ignore below is about a TRANSITIVE crate, so with
+# the default they would never be "encountered" and `unused-ignored-advisory`
+# would fail the gate the day CI's unpinned cargo-deny crossed 0.21 (it did, on
+# 2026-12-08, mid-flight between two PR runs). Keep the whole graph in scope —
+# that is what the rationales below were written for. Compatible with 0.20.x.
+unmaintained = "all"
 yanked = "deny"
 unused-ignored-advisory = "deny"
 ignore = [
