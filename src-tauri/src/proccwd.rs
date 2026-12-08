@@ -44,13 +44,16 @@
 //! Local tabs only: over SSH the shell is on another host and there is no pid to
 //! inspect, so remote follow still depends on the server emitting OSC 7.
 
+use crate::diag::Logged;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// The current working directory of process `pid`, or `None` when the OS won't
 /// say (see the module docs — this is an expected outcome, not an error).
 pub fn process_cwd(pid: u32) -> Option<String> {
     let pid = Pid::from_u32(pid);
-    let mut sys = System::new();
+    // `debug`, not `warn`: this runs on a poll, and the module's contract is
+    // that a missing answer just leaves the panel where it was.
+    let mut sys = System::new().log_debug("terminal", "the process table was not opened")?;
     // Refresh exactly one process and only its cwd: a full refresh would walk
     // every process on the machine, and this runs on a poll.
     sys.refresh_processes_specifics(
@@ -70,7 +73,10 @@ pub fn process_cwd(pid: u32) -> Option<String> {
 #[cfg_attr(unix, allow(dead_code))]
 pub fn has_children(pid: u32) -> bool {
     let parent = Pid::from_u32(pid);
-    let mut sys = System::new();
+    let Some(mut sys) = System::new().log_debug("terminal", "the process table was not opened")
+    else {
+        return false;
+    };
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     sys.processes().values().any(|p| p.parent() == Some(parent))
 }

@@ -25,6 +25,7 @@
 // what macOS lacks a `timeout` for. Those runs print the raw readings (`R`
 // lines), like the remote script: the verdict is `classifyAttempt`'s.
 
+use crate::diag::Logged;
 use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use std::ffi::{OsStr, OsString};
@@ -113,13 +114,16 @@ fn route_src(ip: IpAddr) -> Option<IpAddr> {
 /// `ip -o addr` — the frontend decides what to show.
 fn host_facts() -> (String, Vec<String>) {
     let hostname = sysinfo::System::host_name().unwrap_or_default();
-    let nets = sysinfo::Networks::new_with_refreshed_list();
+    let nets = sysinfo::Networks::new_with_refreshed_list()
+        .log_warn("netcheck", "network interfaces were not read");
     let mut addrs = Vec::new();
-    for data in nets.list().values() {
-        for ipn in data.ip_networks() {
-            let a = format!("{}/{}", ipn.addr, ipn.prefix);
-            if !addrs.contains(&a) {
-                addrs.push(a);
+    if let Some(nets) = nets.as_ref() {
+        for data in nets.values() {
+            for ipn in data.ip_networks() {
+                let a = format!("{}/{}", ipn.addr, ipn.prefix);
+                if !addrs.contains(&a) {
+                    addrs.push(a);
+                }
             }
         }
     }
