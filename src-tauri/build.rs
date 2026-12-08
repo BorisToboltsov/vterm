@@ -46,9 +46,26 @@ const APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1"
 /// app binary.
 #[cfg(windows)]
 fn link_manifest_into_every_target() {
-    let manifest =
-        std::path::Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"))
-            .join("windows-app-manifest.xml");
-    std::fs::write(&manifest, APP_MANIFEST).expect("write the app manifest");
-    embed_resource::compile_for_everything(manifest, embed_resource::NONE);
+    let dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    std::fs::write(dir.join("windows-app-manifest.xml"), APP_MANIFEST)
+        .expect("write the app manifest");
+    // The resource compiler takes an .rc script, not the manifest itself (a raw
+    // .xml makes rc.exe parse it as RC source, RC2135); `1 24 "…"` is the
+    // canonical ID-1 RT_MANIFEST line. embed-resource runs the compiler with
+    // the script's directory as the working one, so the bare name resolves.
+    std::fs::write(
+        dir.join("windows-app-manifest.rc"),
+        "1 24 \"windows-app-manifest.xml\"\r\n",
+    )
+    .expect("write the manifest resource script");
+    let embedded = embed_resource::compile_for_everything(
+        dir.join("windows-app-manifest.rc"),
+        embed_resource::NONE,
+    );
+    // `NotWindows` can't happen under `cfg(windows)`; `NotAttempted`/`Failed`
+    // mean the runner can't compile a resource — the app would then ship
+    // without the manifest, so say it loudly instead of building on silently.
+    if !matches!(embedded, embed_resource::CompilationResult::Ok) {
+        panic!("embedding the Windows app manifest failed: {embedded:?}");
+    }
 }
