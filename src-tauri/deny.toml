@@ -55,22 +55,15 @@ ignore = [
   "RUSTSEC-2023-0071",
 
   # ── Unmaintained, transitive from Tauri's Linux WebKitGTK stack ─────────────
-  # proc-macro-error — pulled by `glib-macros 0.18.5` (`cargo tree -i
-  # proc-macro-error --target all`), i.e. the gtk-rs 0.18 (GTK3) bindings under
-  # tauri → muda / tao / wry / webkit2gtk. Linux-only and pulled by tauri CORE,
-  # so no plugin removal shrinks it. Clears when Tauri's Linux backend moves off
-  # gtk-rs 0.18.
-  "RUSTSEC-2024-0370",
+  # NOTE: RUSTSEC-2024-0370 (proc-macro-error, via glib-macros under the gtk-rs
+  # 0.18 GTK3 bindings) was removed here on 2026-12-08: tauri 2.13 moved the
+  # Linux backend to gtk-rs 0.19 and the crate left the tree.
   # NOTE: the gtk-rs GTK3 "unmaintained" advisories (RUSTSEC-2024-0411…0420) were
   # WITHDRAWN by RustSec on 2026-08-14 and are no longer reported — don't re-add.
   # glib < 0.20.0 `VariantStrIter` unsoundness (RUSTSEC-2024-0429 /
-  # GHSA-wrw7-89jp-8q8g) is the same cluster (atk → glib 0.18.5), filed
-  # `informational = "unsound"`: cargo-deny keeps it below the deny threshold, so
-  # it is documented, not suppressed (an ignore would fail `unused-ignored-
-  # advisory`). An external GHSA-based SCA scan does flag it; accepted for the
-  # same reason. Our code never calls `VariantStrIter` (we touch glib only through
-  # gtk/gdk in winhit.rs), so the unsound path is never exercised. Resolves when
-  # Tauri's Linux stack moves to gtk-rs 0.20+.
+  # GHSA-wrw7-89jp-8q8g) was the same old cluster (atk → glib 0.18.5): the
+  # gtk-rs 0.19 move took glib past 0.20, so the unsound path is gone from the
+  # tree along with the cluster.
 
   # NOTE: the two quick-xml DoS advisories (RUSTSEC-2026-0194/0195) were removed
   # here once `plist 1.10.0` pulled `quick-xml 0.41.0` (the fixed line) — the
