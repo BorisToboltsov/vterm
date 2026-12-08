@@ -24,6 +24,8 @@ use sysinfo::{
     Users, MINIMUM_CPU_UPDATE_INTERVAL,
 };
 
+use crate::diag::Logged;
+
 use super::{
     Extras, Hardware, Metrics, MetricsDetail, NetIface, Partition, Proc, ProcRow, ProcessDetail,
     Sensor, PROC_CAP,
@@ -93,9 +95,14 @@ pub(super) fn top_procs_label(procs: &[(String, f64)], n: usize) -> String {
 /// Cumulative received/transmitted bytes over the sampling window (non-loopback).
 fn net_totals(nets: &Networks) -> (u64, u64) {
     let entries: Vec<(String, u64, u64)> = nets
-        .list()
         .iter()
-        .map(|(name, d)| (name.clone(), d.received(), d.transmitted()))
+        .map(|(name, d)| {
+            (
+                name.to_string_lossy().into_owned(),
+                d.received(),
+                d.transmitted(),
+            )
+        })
         .collect();
     sum_net(&entries)
 }
@@ -114,7 +121,7 @@ fn disk_io_totals(sys: &System) -> (u64, u64) {
 fn cpu_temp(components: &Components) -> Option<f64> {
     let mut cpuish: Option<f64> = None;
     let mut hottest: Option<f64> = None;
-    for c in components.list() {
+    for c in components {
         let Some(temp) = c.temperature().map(f64::from) else {
             continue;
         };
@@ -132,8 +139,8 @@ fn cpu_temp(components: &Components) -> Option<f64> {
 
 /// First non-loopback IPv4 address, if any (best-effort; empty otherwise).
 fn local_ipv4(nets: &Networks) -> Option<String> {
-    for (name, d) in nets.list() {
-        if is_loopback(name) {
+    for (name, d) in nets {
+        if is_loopback(&name.to_string_lossy()) {
             continue;
         }
         for ipn in d.ip_networks() {
@@ -176,7 +183,6 @@ fn proc_rows(sys: &System, users: &Users, total_mem: u64) -> Vec<Proc> {
 /// Real mounted filesystems as [`Partition`]s (inode counts unavailable via sysinfo).
 fn partitions(disks: &Disks) -> Vec<Partition> {
     disks
-        .list()
         .iter()
         .filter(|d| d.total_space() > 0)
         .map(|d| {
@@ -197,7 +203,6 @@ fn partitions(disks: &Disks) -> Vec<Partition> {
 /// Temperature sensors from `sysinfo` components (drops entries with no reading).
 fn sensors(components: &Components) -> Vec<Sensor> {
     components
-        .list()
         .iter()
         .filter_map(|c| {
             let temp = f64::from(c.temperature()?);
@@ -214,11 +219,10 @@ fn sensors(components: &Components) -> Vec<Sensor> {
 /// Per-interface network rows with per-second rates over `secs` (non-loopback).
 /// `sysinfo` exposes error counters but not drops, so drops report 0.
 fn net_ifaces(nets: &Networks, secs: f64) -> Vec<NetIface> {
-    nets.list()
-        .iter()
-        .filter(|(name, _)| !is_loopback(name))
+    nets.iter()
+        .filter(|(name, _)| !is_loopback(&name.to_string_lossy()))
         .map(|(name, d)| NetIface {
-            name: name.clone(),
+            name: name.to_string_lossy().into_owned(),
             rx_rate: (d.received() as f64 / secs) as u64,
             tx_rate: (d.transmitted() as f64 / secs) as u64,
             rx_errs: d.errors_on_received(),
@@ -236,8 +240,10 @@ fn net_ifaces(nets: &Networks, secs: f64) -> Vec<NetIface> {
 fn load_average() -> (Option<f64>, Option<f64>, Option<f64>) {
     #[cfg(not(windows))]
     {
-        let la = System::load_average();
-        (Some(la.one), Some(la.five), Some(la.fifteen))
+        match System::load_average().log_warn("monitoring", "load average was not read") {
+            Some(la) => (Some(la.one), Some(la.five), Some(la.fifteen)),
+            None => (None, None, None),
+        }
     }
     #[cfg(windows)]
     {
@@ -247,22 +253,27 @@ fn load_average() -> (Option<f64>, Option<f64>, Option<f64>) {
 
 /// Status-bar metrics for the local machine (two samples ~200 ms apart).
 pub(super) async fn collect_metrics() -> Metrics {
-    let mut sys = System::new();
+    let Some(mut sys) = System::new().log_warn("monitoring", "local metrics were not read") else {
+        return Metrics::default();
+    };
     sys.refresh_memory();
     sys.refresh_cpu_usage();
     sys.refresh_processes(ProcessesToUpdate::All, true);
-    let mut nets = Networks::new_with_refreshed_list();
+    let mut nets = Networks::new_with_refreshed_list()
+        .log_warn("monitoring", "network interfaces were not read");
 
     let t0 = Instant::now();
     tokio::time::sleep(sample_interval()).await;
 
     sys.refresh_cpu_usage();
     sys.refresh_processes(ProcessesToUpdate::All, true);
-    nets.refresh(false);
+    if let Some(nets) = nets.as_mut() {
+        nets.refresh(false);
+    }
     let secs = t0.elapsed().as_secs_f64().max(1e-3);
 
     let total_mem = sys.total_memory();
-    let (net_rx, net_tx) = net_totals(&nets);
+    let (net_rx, net_tx) = nets.as_ref().map(net_totals).unwrap_or((0, 0));
     let (disk_r, disk_w) = disk_io_totals(&sys);
     let procs: Vec<(String, f64)> = sys
         .processes()
@@ -274,10 +285,11 @@ pub(super) async fn collect_metrics() -> Metrics {
             )
         })
         .collect();
-    let (disk_used, disk_total) = match root_disk_from_disks(&Disks::new_with_refreshed_list()) {
-        Some((used, total)) => (Some(used), Some(total)),
-        None => (None, None),
-    };
+    let (disk_used, disk_total) = Disks::new_with_refreshed_list()
+        .log_warn("monitoring", "the disk list was not read")
+        .and_then(|disks| root_disk_from_disks(&disks))
+        .map(|(used, total)| (Some(used), Some(total)))
+        .unwrap_or((None, None));
     let (load1, load5, load15) = load_average();
     let os = System::name().unwrap_or_default();
     let pretty_name = {
@@ -300,7 +312,7 @@ pub(super) async fn collect_metrics() -> Metrics {
         mem_used: Some(total_mem.saturating_sub(sys.available_memory())),
         swap_total: Some(sys.total_swap()),
         swap_used: Some(sys.used_swap()),
-        uptime_secs: Some(System::uptime()),
+        uptime_secs: System::uptime().log_warn("monitoring", "uptime was not read"),
         disk_used,
         disk_total,
         load1,
@@ -311,8 +323,10 @@ pub(super) async fn collect_metrics() -> Metrics {
         disk_read_rate: Some((disk_r as f64 / secs) as u64),
         disk_write_rate: Some((disk_w as f64 / secs) as u64),
         top_proc: top_procs_label(&procs, 3),
-        cpu_temp: cpu_temp(&Components::new_with_refreshed_list()),
-        ip: local_ipv4(&nets).unwrap_or_default(),
+        cpu_temp: Components::new_with_refreshed_list()
+            .log_warn("monitoring", "the sensor list was not read")
+            .and_then(|components| cpu_temp(&components)),
+        ip: nets.as_ref().and_then(local_ipv4).unwrap_or_default(),
         cpu_count: u32::try_from(sys.cpus().len()).ok().filter(|&n| n > 0),
         ..Default::default()
     }
@@ -322,7 +336,6 @@ pub(super) async fn collect_metrics() -> Metrics {
 /// [`root_disk`] so the selection logic stays pure and testable.
 fn root_disk_from_disks(disks: &Disks) -> Option<(u64, u64)> {
     let entries: Vec<(String, u64, u64)> = disks
-        .list()
         .iter()
         .map(|d| {
             (
@@ -365,29 +378,34 @@ fn all_rows(sys: &System, users: &Users, total_mem: u64) -> Vec<ProcRow> {
 /// Detailed monitoring-overlay metrics (heavier; two samples ~200 ms apart). The
 /// full process list only when `processes` — the Processes section is on screen.
 pub(super) async fn collect_detail(processes: bool) -> MetricsDetail {
-    let mut sys = System::new();
+    let Some(mut sys) = System::new().log_warn("monitoring", "local metrics were not read") else {
+        return MetricsDetail::default();
+    };
     sys.refresh_memory();
     sys.refresh_cpu_usage();
     sys.refresh_processes(ProcessesToUpdate::All, true);
-    let mut nets = Networks::new_with_refreshed_list();
+    let mut nets = Networks::new_with_refreshed_list()
+        .log_warn("monitoring", "network interfaces were not read");
 
     let t0 = Instant::now();
     tokio::time::sleep(sample_interval()).await;
 
     sys.refresh_cpu_usage();
     sys.refresh_processes(ProcessesToUpdate::All, true);
-    nets.refresh(false);
+    if let Some(nets) = nets.as_mut() {
+        nets.refresh(false);
+    }
     let secs = t0.elapsed().as_secs_f64().max(1e-3);
 
-    let users = Users::new_with_refreshed_list();
+    let users =
+        Users::new_with_refreshed_list().log_warn("monitoring", "the user list was not read");
     let total_mem = sys.total_memory();
-    let mut rows = proc_rows(&sys, &users, total_mem);
+    let mut rows = match users.as_ref() {
+        Some(users) => proc_rows(&sys, users, total_mem),
+        None => Vec::new(),
+    };
 
-    let per_cpu = sys
-        .cpus()
-        .iter()
-        .map(|c| f64::from(c.cpu_usage()))
-        .collect();
+    let per_cpu = sys.cpus().iter().map(|c| f64::from(c.usage())).collect();
     // Current frequency per logical CPU; a platform that reports none gives zeros,
     // which are unknown rather than a measurement.
     sys.refresh_cpu_frequency();
@@ -409,8 +427,9 @@ pub(super) async fn collect_detail(processes: bool) -> MetricsDetail {
         .collect::<Vec<_>>()
         .join(", ");
 
-    let components = Components::new_with_refreshed_list();
-    let sensors_installed = !components.list().is_empty();
+    let components = Components::new_with_refreshed_list()
+        .log_warn("monitoring", "the sensor list was not read");
+    let sensors_installed = components.as_ref().is_some_and(|c| !c.is_empty());
     let procs_running = sys
         .processes()
         .values()
@@ -426,15 +445,24 @@ pub(super) async fn collect_detail(processes: bool) -> MetricsDetail {
         top_procs,
         top_mem,
         top_mem_procs,
-        partitions: partitions(&Disks::new_with_refreshed_list()),
-        sensors: sensors(&components),
+        partitions: Disks::new_with_refreshed_list()
+            .log_warn("monitoring", "the disk list was not read")
+            .map(|disks| partitions(&disks))
+            .unwrap_or_default(),
+        sensors: components.as_ref().map(sensors).unwrap_or_default(),
         sensors_installed,
-        net_ifaces: net_ifaces(&nets, secs),
+        net_ifaces: nets
+            .as_ref()
+            .map(|nets| net_ifaces(nets, secs))
+            .unwrap_or_default(),
         procs_running: Some(procs_running),
         cpu_freq_mhz,
         process_total: Some(sys.processes().len() as u64),
         processes: if processes {
-            let mut all = all_rows(&sys, &users, total_mem);
+            let mut all = match users.as_ref() {
+                Some(users) => all_rows(&sys, users, total_mem),
+                None => Vec::new(),
+            };
             all.sort_by_key(|r| r.pid);
             all.truncate(PROC_CAP);
             all
@@ -460,7 +488,7 @@ fn status_key(status: ProcessStatus) -> &'static str {
 
 /// One local process's details (on a click); None when it is gone.
 pub(super) async fn collect_process(pid: u32) -> Option<ProcessDetail> {
-    let mut sys = System::new();
+    let mut sys = System::new().log_warn("monitoring", "the process list was not read")?;
     let id = Pid::from_u32(pid);
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[id]),
@@ -468,10 +496,11 @@ pub(super) async fn collect_process(pid: u32) -> Option<ProcessDetail> {
         ProcessRefreshKind::everything(),
     );
     let p = sys.process(id)?;
-    let users = Users::new_with_refreshed_list();
+    let users =
+        Users::new_with_refreshed_list().log_warn("monitoring", "the user list was not read");
     let user = p
         .user_id()
-        .and_then(|uid| users.get_user_by_id(uid))
+        .and_then(|uid| users.as_ref().and_then(|u| u.get_user_by_id(uid)))
         .map(|u| u.name().to_string())
         .unwrap_or_default();
     let cmdline = p
@@ -496,7 +525,10 @@ pub(super) async fn collect_process(pid: u32) -> Option<ProcessDetail> {
 /// Static machine spec for the overlay's hardware card. GPU/Docker/SMART/OOM are
 /// server-shaped and skipped locally; the CPU spec fills cleanly from sysinfo.
 pub(super) async fn collect_extras() -> Extras {
-    let mut sys = System::new();
+    let Some(mut sys) = System::new().log_warn("monitoring", "local hardware info was not read")
+    else {
+        return Extras::default();
+    };
     sys.refresh_cpu_all();
     let cpus = sys.cpus();
     let threads = cpus.len() as u32;
