@@ -3254,6 +3254,8 @@
         sessionId={tab.sessionId}
         chatPromptId={srv?.chatPromptId ?? null}
         serverExecMode={srv?.execMode ?? null}
+        fwdServerId={srv?.id ?? null}
+        fwdSshTarget={srv ? `${srv.username}@${srv.host}` : ""}
         connection={dockConnection(tab.status)}
         terminalCwd={terminalCwd[tab.sessionId] ?? null}
         promptVars={aiPromptVarsFor(tab)}

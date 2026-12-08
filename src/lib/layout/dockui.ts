@@ -29,6 +29,8 @@ export function panelLabel(id: PanelId): string {
       return t("scenarios.panelTitle");
     case "ai":
       return t("ai.panelTitle");
+    case "fwd":
+      return t("fwd.panelTitle");
   }
 }
 

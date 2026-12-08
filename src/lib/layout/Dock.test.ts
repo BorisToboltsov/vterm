@@ -133,7 +133,7 @@ describe("Dock — chrome", () => {
     const corner = screen.getByTestId("dock-corner-left");
     expect(bottom.firstElementChild).toBe(corner);
     expect(corner).toContainElement(screen.getByTestId("dock-toggle-bottom"));
-    expect(bottom.lastElementChild).toBe(screen.getByTestId("dock-tab-scenarios"));
+    expect(bottom.lastElementChild).toBe(screen.getByTestId("dock-tab-fwd"));
   });
 
   it("lines the bottom dock's corner up with the left rail: same width, button centred, a border down", () => {
@@ -217,6 +217,7 @@ describe("Dock — hidden panels", () => {
     setPanelHidden("k8s", true);
     setPanelHidden("ci", true);
     setPanelHidden("scenarios", true);
+    setPanelHidden("fwd", true);
     render(Dock, { props: { side: "bottom", sessionId: "s1", connection: "connected", panel } });
     expect(screen.queryByTestId("dock-bottom")).toBeNull();
   });
@@ -515,7 +516,7 @@ describe("Dock — moving a panel", () => {
     // Only the other two docks are offered.
     expect(screen.queryByRole("menuitem", { name: "Move to the left panel" })).toBeNull();
     await fireEvent.click(screen.getByRole("menuitem", { name: "Move to the bottom panel" }));
-    expect(layout.docks.bottom.panels).toEqual(["docker", "k8s", "ci", "scenarios", "servers"]);
+    expect(layout.docks.bottom.panels).toEqual(["docker", "k8s", "ci", "scenarios", "fwd", "servers"]);
     expect(layout.docks.left.panels).toEqual(["db"]);
   });
 
@@ -545,7 +546,7 @@ describe("Dock — moving a panel", () => {
     dockDrag.over = { side: "right", index: 1 };
     flushSync();
     expect(strip("right")).toEqual(["SFTP", "[Docker]", "Git", "AI"]);
-    expect(strip("bottom")).toEqual(["k8s", "CI", "Scenarios"]);
+    expect(strip("bottom")).toEqual(["k8s", "CI", "Scenarios", "Forwarding"]);
     // The pointer moves on: the slot follows it.
     dockDrag.over = { side: "right", index: 3 };
     flushSync();
@@ -607,6 +608,7 @@ describe("Dock — moving a panel", () => {
     movePanel("k8s", "right");
     movePanel("ci", "right");
     movePanel("scenarios", "right");
+    movePanel("fwd", "right");
     setDockCollapsed("bottom", false);
     render(Dock, { props: { side: "bottom", sessionId: "s1", connection: "connected", panel } });
     dockDrag.panel = "docker";

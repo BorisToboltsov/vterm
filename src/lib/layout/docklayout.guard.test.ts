@@ -68,7 +68,7 @@ const all = sources();
 const read = (rel: string) => code(join(SRC, ...rel.split("/")));
 
 /** The tool panels: everything a dock can hold. */
-const SESSION_PANELS = ["SftpPanel", "LocalFilePanel", "GitPanel", "DockerPanel", "K8sPanel", "AiChat"];
+const SESSION_PANELS = ["SftpPanel", "LocalFilePanel", "GitPanel", "DockerPanel", "K8sPanel", "AiChat", "FwdPanel"];
 
 describe("dock layout guard", () => {
   describe("a stored layout goes through loadDocks", () => {
@@ -105,8 +105,19 @@ describe("dock layout guard", () => {
   });
 
   describe("two classes of tabs", () => {
-    it("the tool panels are the nine the model names — no terminal, no editor", () => {
-      expect([...PANEL_IDS].sort()).toEqual(["ai", "ci", "db", "docker", "files", "git", "k8s", "scenarios", "servers"]);
+    it("the tool panels are the ten the model names — no terminal, no editor", () => {
+      expect([...PANEL_IDS].sort()).toEqual([
+        "ai",
+        "ci",
+        "db",
+        "docker",
+        "files",
+        "fwd",
+        "git",
+        "k8s",
+        "scenarios",
+        "servers",
+      ]);
     });
 
     it("a session panel is rendered by DockPanel and nowhere else", () => {
@@ -157,7 +168,7 @@ describe("dock layout guard", () => {
 
     it("no panel reads the layout or the dock model", () => {
       const panels = all.filter((f) =>
-        /^lib\/\w+\/(?:DockPanel|ServerTree|SftpPanel|LocalFilePanel|FileBrowser|AiChat|Git\w*|Docker\w*|K8s\w*)\.svelte$/.test(
+        /^lib\/\w+\/(?:DockPanel|ServerTree|SftpPanel|LocalFilePanel|FileBrowser|AiChat|Git\w*|Docker\w*|K8s\w*|Fwd\w*)\.svelte$/.test(
           f,
         ),
       );

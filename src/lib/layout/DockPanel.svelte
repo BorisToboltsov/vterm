@@ -18,6 +18,7 @@
   import type { DockerContainer, DockerFacts } from "../docker/docker";
   import K8sPanel from "../k8s/K8sPanel.svelte";
   import CiPanel from "../ci/CiPanel.svelte";
+  import FwdPanel from "../fwd/FwdPanel.svelte";
   import type { Repo } from "../ci/forge";
   import type { CiRun } from "../ci/ciparse";
   import type { RawContext } from "../ai/aicontext";
@@ -64,6 +65,8 @@
     promptVars = {},
     aiProd = false,
     aiNoAi = false,
+    fwdServerId = null,
+    fwdSshTarget = "",
     sftpGroup = null,
     onProjectCommand,
     onOpenPanel,
@@ -130,6 +133,10 @@
     aiProd?: boolean;
     /** The active server is `noAi`-flagged — blocks AI context + execution (17.7). */
     aiNoAi?: boolean;
+    /** The active server's profile id — where the forwarding panel's edits land. */
+    fwdServerId?: string | null;
+    /** `user@host` of the active server — the forwarding editor's ssh line. */
+    fwdSshTarget?: string;
     /** Synchronous input is on for this session: the file panel uploads to the group (ADR 0064). */
     sftpGroup?: SftpGroup | null;
     /** The file panel's project strip: a command typed into this tab's terminal, in `root` (ADR 0077). */
@@ -250,4 +257,6 @@
     selectionLines={aiSelectionLines}
     hasRecording={aiRecording}
   />
+{:else if id === "fwd"}
+  <FwdPanel {sessionId} {visible} {sessionReady} ssh={kind === "ssh"} serverId={fwdServerId} sshTarget={fwdSshTarget} />
 {/if}

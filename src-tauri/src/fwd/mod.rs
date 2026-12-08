@@ -99,32 +99,30 @@ impl Inbound {
 }
 
 impl Forwards {
-    /// The states of a session's rules — the rules it has heard of; a rule
-    /// never started shows as stopped in the panel, which knows the profile.
-    pub fn snapshot(&self, session_id: &str) -> Vec<ForwardState> {
-        self.0
-            .locked()
-            .get(session_id)
-            .map(|rules| {
-                let mut states: Vec<ForwardState> = rules
-                    .values()
-                    .map(|r| ForwardState {
-                        id: r.rule.id.clone(),
-                        kind: r.rule.kind,
-                        enabled: r.rule.enabled,
-                        listen_port: r.rule.listen_port,
-                        remote_bind: r.rule.remote_bind.clone(),
-                        dest_host: r.rule.dest_host.clone(),
-                        dest_port: r.rule.dest_port,
-                        state: r.state,
-                        why: r.why.clone(),
-                        connections: r.conns.load(Ordering::Relaxed),
-                    })
-                    .collect();
-                states.sort_by(|a, b| a.listen_port.cmp(&b.listen_port).then(a.id.cmp(&b.id)));
-                states
+    /// The session's rules as the panel sees them: the profile's rules in its
+    /// own order, each with its live state — a rule never started reads as
+    /// stopped, a rule the registry lost (the session ended) reads the same.
+    pub fn merged(&self, session_id: &str, rules: &[ForwardRule]) -> Vec<ForwardState> {
+        let all = self.0.locked();
+        let live = all.get(session_id);
+        rules
+            .iter()
+            .map(|rule| {
+                let running = live.and_then(|l| l.get(&rule.id));
+                ForwardState {
+                    id: rule.id.clone(),
+                    kind: rule.kind,
+                    enabled: rule.enabled,
+                    listen_port: rule.listen_port,
+                    remote_bind: rule.remote_bind.clone(),
+                    dest_host: rule.dest_host.clone(),
+                    dest_port: rule.dest_port,
+                    state: running.map_or(RuleState::Stopped, |r| r.state),
+                    why: running.and_then(|r| r.why.clone()),
+                    connections: running.map_or(0, |r| r.conns.load(Ordering::Relaxed)),
+                }
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// Raise one rule on a session. Starting a rule that already runs is a
@@ -183,7 +181,12 @@ impl Forwards {
                             kind = ?rule.kind,
                             "a forwarding rule is up on this machine's loopback"
                         );
-                        emit(app, session_id, origin, &self.snapshot(session_id));
+                        emit(
+                            app,
+                            session_id,
+                            origin,
+                            &merged_snapshot(app, self, session_id),
+                        );
                         return;
                     }
                     Err(err) => {
@@ -231,7 +234,12 @@ impl Forwards {
                             bind = %bind,
                             "a reverse forwarding rule is up on the server"
                         );
-                        emit(app, session_id, origin, &self.snapshot(session_id));
+                        emit(
+                            app,
+                            session_id,
+                            origin,
+                            &merged_snapshot(app, self, session_id),
+                        );
                         return;
                     }
                     Err(err) => {
@@ -265,7 +273,12 @@ impl Forwards {
                     conns: Arc::new(AtomicUsize::new(0)),
                 },
             );
-        emit(app, session_id, origin, &self.snapshot(session_id));
+        emit(
+            app,
+            session_id,
+            origin,
+            &merged_snapshot(app, self, session_id),
+        );
     }
 
     /// Stop one rule: no new connections come through it; the ones it carries
@@ -315,7 +328,12 @@ impl Forwards {
             port = port_of,
             "a forwarding rule stopped: new connections are refused, the live ones finish"
         );
-        emit(app, session_id, origin, &self.snapshot(session_id));
+        emit(
+            app,
+            session_id,
+            origin,
+            &merged_snapshot(app, self, session_id),
+        );
     }
 
     /// Everything a session's rules held, for `end_session`: the local
@@ -418,6 +436,17 @@ pub async fn sync_server(
     }
 }
 
+/// The whole snapshot the panel shows: the profile's rules with their live
+/// states, in the profile's order.
+fn merged_snapshot(app: &AppHandle, forwards: &Forwards, session_id: &str) -> Vec<ForwardState> {
+    let rules = app
+        .state::<crate::AppState>()
+        .session_server(session_id)
+        .map(|p| p.forwards)
+        .unwrap_or_default();
+    forwards.merged(session_id, &rules)
+}
+
 fn emit(app: &AppHandle, session_id: &str, origin: &str, snapshot: &[ForwardState]) {
     WindowSink::following(app, session_id, origin).emit(&state_event(session_id), snapshot);
 }
@@ -448,29 +477,66 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_is_sorted_by_port_and_counts_connections() {
+    fn the_merged_view_keeps_the_profiles_order_and_carries_live_states() {
         let fw = Forwards::default();
         let session = "s1";
         {
             let mut all = fw.0.locked();
             let live = all.entry(session.into()).or_default();
             for (id, running) in [
-                rule("b", 8080, RuleState::Active),
-                rule("a", 5432, RuleState::Active),
                 rule("c", 1080, RuleState::Failed),
+                rule("a", 5432, RuleState::Active),
             ] {
                 live.insert(id, running);
             }
         }
-        let snap = fw.snapshot(session);
+        // The profile's order wins; a rule the registry never heard of reads
+        // as stopped; the failed one keeps its state, connections and all.
+        let profile = vec![
+            crate::model::ForwardRule {
+                id: "b".into(),
+                kind: ForwardKind::Local,
+                enabled: false,
+                listen_port: 8080,
+                remote_bind: None,
+                dest_host: "10.0.0.18".into(),
+                dest_port: 6379,
+            },
+            crate::model::ForwardRule {
+                id: "a".into(),
+                kind: ForwardKind::Local,
+                enabled: true,
+                listen_port: 5432,
+                remote_bind: None,
+                dest_host: "10.1.30.42".into(),
+                dest_port: 5432,
+            },
+        ];
+        let snap = fw.merged(session, &profile);
         assert_eq!(
-            snap.iter().map(|s| s.listen_port).collect::<Vec<_>>(),
-            vec![1080, 5432, 8080]
+            snap.iter().map(|s| &s.id).collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "the profile's order, not the registry's"
         );
-        assert_eq!(snap[0].state, RuleState::Failed);
-        assert_eq!(snap[0].connections, 2, "the counter travels with the state");
-        // A session nobody registered has nothing to say.
-        assert!(fw.snapshot("nope").is_empty());
+        assert_eq!(snap[0].state, RuleState::Stopped, "never started");
+        assert_eq!(snap[0].connections, 0);
+        assert_eq!(snap[1].state, RuleState::Active);
+        assert_eq!(snap[1].connections, 2, "the counter travels with the state");
+        // A failed rule keeps its state where the profile still carries it.
+        let with_failed = [crate::model::ForwardRule {
+            id: "c".into(),
+            kind: ForwardKind::Local,
+            enabled: true,
+            listen_port: 1080,
+            remote_bind: None,
+            dest_host: "10.1.30.42".into(),
+            dest_port: 5432,
+        }];
+        assert_eq!(fw.merged(session, &with_failed)[0].state, RuleState::Failed);
+        // A session nobody registered: its rules stand, stopped.
+        let unknown = fw.merged("nope", &profile);
+        assert_eq!(unknown.len(), 2);
+        assert!(unknown.iter().all(|s| s.state == RuleState::Stopped));
     }
 
     #[test]
@@ -488,7 +554,10 @@ mod tests {
             }
         }
         assert_eq!(fw.close_session("s1"), 2, "only what ran counts");
-        assert!(fw.snapshot("s1").is_empty());
+        assert!(
+            fw.0.locked().get("s1").is_none(),
+            "the registry entry goes with the session"
+        );
         assert_eq!(fw.close_session("s1"), 0, "closing twice says nothing more");
     }
 

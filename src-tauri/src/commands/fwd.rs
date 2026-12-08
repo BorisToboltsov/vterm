@@ -11,16 +11,20 @@ use crate::store;
 use crate::{fwd, session_arc, AppState};
 use tauri::{AppHandle, Manager, State};
 
-/// The session's rule states — what the panel opens with and what it falls
-/// back to when it takes a tab over.
+/// The session's rule states — the profile's rules with their live states,
+/// what the panel opens with and what it falls back to when it takes a tab
+/// over. An unknown session (a local tab, a closed one) simply has none.
 #[tauri::command]
 pub async fn fwd_list(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
 ) -> AppResult<Vec<ForwardState>> {
-    session_arc(&state, &session_id).await?;
-    Ok(app.state::<Forwards>().snapshot(&session_id))
+    let rules = state
+        .session_server(&session_id)
+        .map(|p| p.forwards)
+        .unwrap_or_default();
+    Ok(app.state::<Forwards>().merged(&session_id, &rules))
 }
 
 /// Raise one rule of this session by hand — a rule the profile keeps
@@ -43,7 +47,11 @@ pub async fn fwd_start(
     app.state::<Forwards>()
         .start_rule(&app, &session, &session_id, &rule, window.label())
         .await;
-    Ok(app.state::<Forwards>().snapshot(&session_id))
+    let rules = state
+        .session_server(&session_id)
+        .map(|p| p.forwards)
+        .unwrap_or_default();
+    Ok(app.state::<Forwards>().merged(&session_id, &rules))
 }
 
 /// Stop one rule of this session: no new connections, the live ones finish.
@@ -59,7 +67,11 @@ pub async fn fwd_stop(
     app.state::<Forwards>()
         .stop_rule(&app, &session, &session_id, &rule_id, window.label())
         .await;
-    Ok(app.state::<Forwards>().snapshot(&session_id))
+    let rules = state
+        .session_server(&session_id)
+        .map(|p| p.forwards)
+        .unwrap_or_default();
+    Ok(app.state::<Forwards>().merged(&session_id, &rules))
 }
 
 /// Save a server's forwarding rules and bring its live sessions to them —
