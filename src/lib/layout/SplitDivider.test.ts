@@ -58,7 +58,10 @@ describe("SplitDivider", () => {
     const { el } = setup(row);
     expect(el.style.left).toBe("49.95%");
     expect(el.style.width).toBe("0.0999%");
-    expect(el.style.height).toBe("calc(100% - 0px)");
+    // The inset is zero, and a style read back from CSSOM serializes that
+    // zero's sign either way (jsdom 31 writes `+ 0px`, browsers keep `- 0px`);
+    // both spell the same full-height line, so accept either.
+    expect(el.style.height).toMatch(/^calc\(100% [+-] 0px\)$/);
   });
 
   it("a line between two rows is a horizontal separator moved by Up and Down", async () => {
