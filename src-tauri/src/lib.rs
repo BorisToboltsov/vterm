@@ -15,6 +15,7 @@ mod exec;
 mod fileuser;
 mod folders;
 mod format;
+mod fwd;
 mod git;
 mod journal;
 mod kbdauth;

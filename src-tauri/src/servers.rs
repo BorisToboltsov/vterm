@@ -33,6 +33,7 @@ fn add_persisted(
 #[tauri::command]
 pub fn add_server(profile: NewServerProfile, state: State<AppState>) -> AppResult<ServerProfile> {
     let (logins, _) = crate::model::merge_logins(&[], profile.logins)?;
+    crate::model::valid_forwards(&profile.forwards)?;
     let created = ServerProfile {
         id: uuid_like(),
         alias: profile.alias,
@@ -59,6 +60,7 @@ pub fn add_server(profile: NewServerProfile, state: State<AppState>) -> AppResul
         default_login: profile.default_login,
         ask_login: profile.ask_login,
         databases: Vec::new(),
+        forwards: profile.forwards,
     };
     let mut servers = state.servers.locked();
     add_persisted(&mut servers, created, store::save_servers)
@@ -201,6 +203,7 @@ pub fn update_server(
         match servers.iter_mut().find(|s| s.id == id) {
             Some(server) => {
                 let (logins, removed) = crate::model::merge_logins(&server.logins, profile.logins)?;
+                crate::model::valid_forwards(&profile.forwards)?;
                 gone = removed;
                 server.logins = logins;
                 server.default_login = profile.default_login;
@@ -222,6 +225,7 @@ pub fn update_server(
                 server.path_sync = profile.path_sync;
                 server.icon = profile.icon;
                 server.icon_color = profile.icon_color;
+                server.forwards = profile.forwards;
             }
             None => return Err(AppError::UnknownServer),
         }

@@ -140,6 +140,105 @@ pub struct ServerProfile {
     /// connection, addressed as the server sees them. Older builds read none.
     #[serde(default)]
     pub databases: Vec<DbProfile>,
+    /// The port-forwarding rules of this server (ADR 0088): tunnels over its
+    /// SSH connection that live and die with it. Older builds read none.
+    #[serde(default)]
+    pub forwards: Vec<ForwardRule>,
+}
+
+/// Which way a forwarding rule's tunnel runs (ADR 0088). `Local` is `ssh -L`,
+/// `Remote` is `ssh -R`, `Dynamic` is `ssh -D` (a SOCKS5 proxy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+/// A port-forwarding rule of a server (ADR 0088). Mirrors `ForwardRule` in
+/// src/lib/types.ts. `listen_port` is the port the rule opens: on this machine
+/// for `Local`/`Dynamic` (always 127.0.0.1), on the server for `Remote` (bound
+/// to `remote_bind`, defaulting to its loopback). `dest_host`/`dest_port` name
+/// the far end: as the server sees it for `Local`, on this machine for
+/// `Remote`, unused for `Dynamic` (the application picks it per connection).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardRule {
+    pub id: String,
+    pub kind: ForwardKind,
+    /// Raised with the session on connect, not by hand.
+    #[serde(default)]
+    pub enabled: bool,
+    pub listen_port: u16,
+    /// Where the server binds a `Remote` port: `127.0.0.1` (default, its own
+    /// loopback) or `0.0.0.0` (every interface — needs its `GatewayPorts yes`).
+    #[serde(default)]
+    pub remote_bind: Option<String>,
+    #[serde(default)]
+    pub dest_host: String,
+    #[serde(default)]
+    pub dest_port: u16,
+}
+
+/// The addresses a `Remote` rule may ask the server to bind: its loopback, or
+/// everything (`GatewayPorts`). Anything else would open the server to nets it
+/// never chose to serve.
+pub fn valid_remote_bind(addr: &str) -> bool {
+    addr == "127.0.0.1" || addr == "0.0.0.0"
+}
+
+/// The forwarding rules the form or the panel sends, as they will be saved.
+/// Refused: a bad or doubled id, two rules opening the same port on the same
+/// side, a bad `Remote` bind, an empty `Local` destination host.
+pub fn valid_forwards(rules: &[ForwardRule]) -> AppResult<()> {
+    let mut ids = std::collections::HashSet::new();
+    let mut local_ports = std::collections::HashSet::new();
+    let mut remote_ports = std::collections::HashSet::new();
+    for r in rules {
+        if !valid_login_id(&r.id) || !ids.insert(r.id.clone()) {
+            return Err(AppError::Message(format!(
+                "a forwarding rule id is not usable: {}",
+                r.id
+            )));
+        }
+        if r.listen_port == 0 {
+            return Err(AppError::Message("a forwarding rule needs a port".into()));
+        }
+        if r.kind == ForwardKind::Remote {
+            if let Some(bind) = r.remote_bind.as_deref() {
+                if !valid_remote_bind(bind) {
+                    return Err(AppError::Message(format!(
+                        "not a bind the server may take: {bind}"
+                    )));
+                }
+            }
+            if !remote_ports.insert(r.listen_port) {
+                return Err(AppError::Message(format!(
+                    "two rules open port {} on the server",
+                    r.listen_port
+                )));
+            }
+        } else {
+            if !local_ports.insert(r.listen_port) {
+                return Err(AppError::Message(format!(
+                    "two rules open port {} on this machine",
+                    r.listen_port
+                )));
+            }
+        }
+        if r.kind != ForwardKind::Dynamic && r.dest_host.trim().is_empty() {
+            return Err(AppError::Message(
+                "a forwarding rule needs a destination host".into(),
+            ));
+        }
+        if r.kind != ForwardKind::Dynamic && r.dest_port == 0 {
+            return Err(AppError::Message(
+                "a forwarding rule needs a destination port".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Which database server a profile speaks to (ADR 0080).
@@ -416,6 +515,8 @@ pub struct NewServerProfile {
     pub default_login: String,
     #[serde(default)]
     pub ask_login: bool,
+    #[serde(default)]
+    pub forwards: Vec<ForwardRule>,
 }
 
 #[cfg(test)]
@@ -601,6 +702,7 @@ mod tests {
             default_login: String::new(),
             ask_login: false,
             databases: Vec::new(),
+            forwards: Vec::new(),
         };
         let json = serde_json::to_string(&p).unwrap();
         // Field names must be camelCase for the TS frontend.
@@ -717,5 +819,89 @@ mod tests {
         assert_eq!(np.group, None);
         assert_eq!(np.prod, None);
         assert_eq!(np.path_sync, None);
+    }
+
+    fn rule(id: &str, kind: ForwardKind, listen: u16, dest: &str, dest_port: u16) -> ForwardRule {
+        ForwardRule {
+            id: id.into(),
+            kind,
+            enabled: true,
+            listen_port: listen,
+            remote_bind: None,
+            dest_host: dest.into(),
+            dest_port,
+        }
+    }
+
+    #[test]
+    fn forward_rule_round_trips_camel_case() {
+        let r: ForwardRule = serde_json::from_value(serde_json::json!({
+            "id": "fwd-1", "kind": "remote", "enabled": true, "listenPort": 8080,
+            "remoteBind": "0.0.0.0", "destHost": "127.0.0.1", "destPort": 8080
+        }))
+        .unwrap();
+        assert_eq!(r.kind, ForwardKind::Remote);
+        assert_eq!(r.remote_bind.as_deref(), Some("0.0.0.0"));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"listenPort\":8080"));
+        assert!(json.contains("\"remoteBind\":\"0.0.0.0\""));
+        assert!(json.contains("\"kind\":\"remote\""));
+        // A rule saved before `enabled` existed stays off until asked — the
+        // safe default for a listener that was never there before.
+        let legacy: ForwardRule = serde_json::from_value(serde_json::json!({
+            "id": "f", "kind": "local", "listenPort": 5432,
+            "destHost": "10.1.30.42", "destPort": 5432
+        }))
+        .unwrap();
+        assert!(!legacy.enabled);
+        // No `remoteBind` — the server-side bind defaults to its own loopback
+        // (the defaulting itself lives where it is used, `fwd/`).
+        assert_eq!(legacy.remote_bind, None);
+    }
+
+    #[test]
+    fn a_legacy_profile_reads_no_forwards() {
+        let p: ServerProfile =
+            serde_json::from_str(r#"{"id":"1","alias":"a","host":"h","port":22,"username":"u"}"#)
+                .unwrap();
+        assert!(p.forwards.is_empty());
+        let np: NewServerProfile =
+            serde_json::from_str(r#"{"alias":"a","host":"h","port":22,"username":"u"}"#).unwrap();
+        assert!(np.forwards.is_empty());
+    }
+
+    #[test]
+    fn forwards_are_refused_when_they_collide_or_lack_a_target() {
+        let ok = vec![
+            rule("a", ForwardKind::Local, 5432, "10.1.30.42", 5432),
+            rule("b", ForwardKind::Remote, 5432, "127.0.0.1", 5432),
+            rule("c", ForwardKind::Dynamic, 1080, "", 0),
+        ];
+        assert!(valid_forwards(&ok).is_ok());
+        // Same port twice on this machine; the server's side is a separate space.
+        let clash = vec![
+            rule("a", ForwardKind::Local, 5432, "db", 5432),
+            rule("b", ForwardKind::Dynamic, 5432, "", 0),
+        ];
+        assert!(valid_forwards(&clash).is_err());
+        let remote_clash = vec![
+            rule("a", ForwardKind::Remote, 8080, "127.0.0.1", 80),
+            rule("b", ForwardKind::Remote, 8080, "127.0.0.1", 81),
+        ];
+        assert!(valid_forwards(&remote_clash).is_err());
+        // Local and remote share this machine's and the server's side only with
+        // their own kind — a local 5432 and a remote 5432 coexist (checked above).
+        assert!(valid_forwards(&[rule("a::b", ForwardKind::Local, 1, "h", 2)]).is_err());
+        assert!(valid_forwards(&[
+            rule("a", ForwardKind::Local, 1, "h", 2),
+            rule("a", ForwardKind::Local, 3, "h", 2)
+        ])
+        .is_err());
+        assert!(valid_forwards(&[rule("a", ForwardKind::Local, 0, "h", 2)]).is_err());
+        assert!(valid_forwards(&[rule("a", ForwardKind::Local, 1, " ", 2)]).is_err());
+        assert!(valid_forwards(&[rule("a", ForwardKind::Local, 1, "h", 0)]).is_err());
+        let mut bad_bind = rule("a", ForwardKind::Remote, 1, "h", 2);
+        bad_bind.remote_bind = Some("10.0.0.1".into());
+        assert!(valid_forwards(&[bad_bind]).is_err());
     }
 }

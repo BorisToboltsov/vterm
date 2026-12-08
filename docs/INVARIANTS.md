@@ -57,12 +57,13 @@
    доступа» с локальной вкладки — рукопожатие или **его** `bash`/`nc`/`telnet`/`curl` (ADR 0012,
    0033, 0056); **его** `curl`/`openssl` в TLS-инспекторе и HTTP-клиенте (ADR 0014); проверка и
    скачивание релиза GitHub по явному действию (ADR 0031); **его** `gh`/`glab` к **его** GitHub/GitLab
-   в панели CI (ADR 0069); **его** `ansible`/`terraform` на хосте проекта (ADR 0071); **его** форматтеры и языковые серверы на хосте файла (ADR 0076, 0079); база этого компьютера — loopback и сокет, база сервера — через его SSH (ADR 0080). Такой трафик идёт только из Rust:
+   в панели CI (ADR 0069); **его** `ansible`/`terraform` на хосте проекта (ADR 0071); **его** форматтеры и языковые серверы на хосте файла (ADR 0076, 0079); база этого компьютера — loopback и сокет, база сервера — через его SSH (ADR 0080); перенос портов — туннели правил
+   пользователя поверх его SSH, локальные слушатели — только `127.0.0.1` (ADR 0088). Такой трафик идёт только из Rust:
    фронт сетевых вызовов не делает (`vterm/no-network`), CSP строгий; проксировать загрузку
    картинок или данных через Rust — то же обращение в сеть. Шрифты встроены, внешние ссылки —
    только по клику через `tauri-plugin-opener`; диагностика хоста исполняется на хосте сессии.
-   Сокеты приложения — только в `ssh.rs`, `netcheck.rs` и драйверах БД (гейт
-   `app_originated_sockets_live_only_in_ssh_netcheck_and_db`).
+   Сокеты приложения — только в `ssh.rs`, `netcheck.rs`, `db/` и `fwd/` (гейт
+   `app_originated_sockets_live_only_in_ssh_netcheck_db_and_fwd`).
 7. **Границы и предохранители — не одно и то же.** Границы: прод-/`noAi`-гейт в бэкенде, окно
    согласия ИИ, keychain, CSP, capabilities, политики argv (ADR 0036). Предохранители (bias:
    over-flag/over-mask): deny-list опасных команд, `needsConfirm`/`ConfirmDialog`, маскирование
@@ -1579,7 +1580,7 @@ PostgreSQL и MySQL/MariaDB — [ADR 0080](adr/0080-databases.md), обзор и
 | `every_process_is_listed_with_its_cpu_now_not_its_lifetime_average` (Rust) | CPU% процесса — из прироста тиков между опросами, переиспользованный pid — без значения |
 | `a_poisoned_lock_never_cascades` · `the_bridge_source_lists_every_command_module` (Rust) | Вне тестов нет `.lock().unwrap()` и молчаливого `if let Ok(…) = ….lock()`; каждый файл `commands/` — в `BRIDGE` |
 | `network_utilities_never_record_raw_argv_or_output` · `a_netcheck_run_can_always_be_stopped` · `a_local_tool_runs_only_its_fixed_argv` (Rust) | Сетевые утилиты пишут итог; проверку доступа можно остановить; локальный инструмент — только со своим argv |
-| `app_originated_sockets_live_only_in_ssh_netcheck_and_db` (Rust) | Сокеты приложения — только в `ssh.rs`, `netcheck.rs` и драйверах БД |
+| `app_originated_sockets_live_only_in_ssh_netcheck_db_and_fwd` (Rust) | Сокеты приложения — только в `ssh.rs`, `netcheck.rs`, драйверах БД и переносе портов |
 | `the_window_cannot_claim_a_saved_password_and_a_profile_that_left_is_named` · `a_saved_password_never_follows_a_changed_place_or_user` · `nothing_of_a_profile_can_be_an_option_of_the_users_client` (Rust) | «Пароль сохранён» — от прежнего профиля с тем же местом и пользователем, не от окна и архива; поле профиля не станет опцией клиента |
 | `a_prod_database_opens_read_only_whatever_its_profile_says` · `read_only_is_held_by_the_backend_whatever_the_window_asked` · `the_apps_own_reads_pass_and_its_changes_ask` (Rust) | Прод всегда read-only; без согласия — только известное политике, с ним — на один оператор; свои чтения приложения проходят |
 | `a_second_statement_is_seen_behind_quotes_and_comments` · `only_a_read_outside_a_transaction_is_stopped_at_the_row_cap` · `edits_are_updates_and_deletes_outside_the_users_transaction` (Rust) | Один оператор за раз; отмена на пределе не откатывает изменение; правки — только UPDATE/DELETE вне чужой транзакции |
