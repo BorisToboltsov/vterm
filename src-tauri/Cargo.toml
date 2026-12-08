@@ -33,8 +33,6 @@ unused_result_ok = "warn"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-# Windows-манифест в каждый таргет пакета, включая тесты (build.rs, tauri#13419).
-embed-resource = "3"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -53,7 +51,7 @@ tokio = { version = "1.52.3", features = ["full"] }
 tokio-socks = "0.5.2"
 async-http-proxy = { version = "1.2.5", features = ["runtime-tokio", "basic-auth"] }
 directories = "6.0.0"
-tauri-plugin-dialog = "2.7.1"
+tauri-plugin-dialog = "2.9"
 # keyring 4.x reorganised features: the 3.x `apple-native`/`windows-native` flags
 # are gone; the default `v1` feature bundles the native stores (macOS Keychain,
 # Windows Credential Manager). API (Entry/Error/get_set/delete_credential) unchanged.
@@ -182,8 +180,8 @@ windows-core = "0.62"
 [target.'cfg(target_os = "linux")'.dependencies]
 # «Окно под указателем» на X11 (winhit.rs, ADR 0018): GDK спрашивает X-сервер, GTK
 # говорит, где в окне страница. Оба крейта уже в дереве через tao/wry — версии те же.
-gtk = "0.18"
-gdk = "0.18"
+gtk = "0.19"
+gdk = "0.19"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # NSPasteboard — нативное чтение буфера обмена; NSWindow/NSEvent — «окно под
