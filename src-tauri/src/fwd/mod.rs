@@ -642,9 +642,9 @@ mod live_remote {
             }
         });
 
-        let port: u16 = env_or("VTERM_TEST_FWD_PORT", "2224")
+        let port: u16 = env_or("VTERM_TEST_FWD_PORT", "2226")
             .parse()
-            .unwrap_or(2224);
+            .unwrap_or(2226);
         let host = env_or("VTERM_TEST_FWD_HOST", "127.0.0.1");
         let inbound = Arc::new(Inbound::default());
         let mut handle: Handle<Forwarding> = client::connect(

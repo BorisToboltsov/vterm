@@ -23,7 +23,7 @@ services:
       - USER_PASSWORD=testpass
       - SUDO_ACCESS=false
     ports:
-      - "127.0.0.1:2224:2222"
+      - "127.0.0.1:2226:2222"
     volumes:
       - type: bind
         source: ./fwd/forward.conf

@@ -79,6 +79,7 @@ export PATH="$HOME/Library/pnpm/bin:$PATH"    # standalone pnpm
 | Запись сессий | `recording`, `recgroup`, `airunbook`, `aiscript` | `recording.rs` (25 тестов — режимы, пауза, мета) |
 | ИИ | `ai`, `aicore` (слои промпта), `aiprompts`, `aipresets`, `aiexec`, `aidialog`, `redact` | `ai.rs` (17 тестов — экстракторы дельт обоих протоколов) |
 | Логи и текст | `jsonlog`, `highlight`, `search`, `history`, `command` | — |
+| Перенос портов (ADR 0088) | `servers/forwards` (черновики, отказы, маршруты, ssh-строка), компонентный `FwdPanel`; гейты `docklayout.guard`/`dockpanels.guard` о новой панели | `fwd/socks5.rs` (рукопожатие на каждом разрезе), `fwd/mod.rs` (реестр и слитый вид), `model.rs` (правила и отказы); лайв −R против стенда `docker-compose.fwd.yml` |
 | Утилиты | `codec`, `cidr`, `cron`, `jwt`, `pwgen`, `timeconv`, `knownhosts`, `sshkeygen`, `utilities` | `keygen.rs`, `store.rs` (known_hosts) |
 | Состояние и настройки | `settings`, сторы `tabs`/`layout`/`workspaces`/`aichat`/`syncrun`/`transfers` | `store.rs` (атомарность, карантин), `backup.rs` |
 | Оформление | `themes`, `motion`, `idle`, `idlefx`, `icons`, `ctxmenu` | — |
@@ -274,6 +275,7 @@ kubectl --context docker-desktop delete namespace vterm-stand
 | `docker-compose.kbdint.yml` | `127.0.0.1:2223` | `live_kbdint` | [kbdint/kbdint.conf](../e2e/kbdint/kbdint.conf) |
 | `docker-compose.sudo.yml` | `127.0.0.1:2224` | `live_fileuser`, `live_sudo` | [sudo/Dockerfile](../e2e/sudo/Dockerfile) |
 | `docker-compose.db.yml` | `127.0.0.1:2225`, `127.0.0.1:15432` | `live_db` | [db/db.conf](../e2e/db/db.conf): проброс только к своим базам и сокету |
+| `docker-compose.fwd.yml` | `127.0.0.1:2226` | `fwd::live_remote` (ADR 0088) | проброс и есть предмет: [fwd/forward.conf](../e2e/fwd/forward.conf) — `AllowTcpForwarding yes`, но `GatewayPorts no` (порты только на loopback контейнера) |
 
 - **Адрес пишется в каждом опубликованном порту:** `"127.0.0.1:2222:2222"` или `host_ip` в длинной
   форме. `"2222:2222"` слушает на всех интерфейсах машины. Гейт `stands.guard` разбирает каждый
