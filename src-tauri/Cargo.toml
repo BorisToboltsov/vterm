@@ -33,6 +33,8 @@ unused_result_ok = "warn"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# Windows-манифест в каждый таргет пакета, включая тесты (build.rs, tauri#13419).
+embed-resource = "3"
 
 [dependencies]
 tauri = { version = "2", features = [] }
