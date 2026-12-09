@@ -4,6 +4,7 @@
   // rule never reads as magic. The edit happens on a copy; the parent decides
   // what a save means (the panel sends the whole list, the form keeps a draft).
   import { t } from "../i18n";
+  import ForwardDiagram from "./ForwardDiagram.svelte";
   import InfoHint from "../ui/InfoHint.svelte";
   import Modal from "../ui/Modal.svelte";
   import SegmentedControl from "../ui/SegmentedControl.svelte";
@@ -75,17 +76,29 @@
       ? sshEquivalent({ ...form, listenPort: Number(form.listenPort), destPort: Number(form.destPort) }, sshTarget)
       : "",
   );
+
+  /** The diagram's right card names the server; `user@host` loses its user. */
+  const serverName = $derived(sshTarget.split("@").pop() || "");
 </script>
 
 <Modal {open} title={t("fwd.ruleTitle")} width="w-[26rem]" showClose onclose={close}>
   <div class="mb-2"><SegmentedControl bind:value={form.kind} options={kindOptions} label={t("fwd.ruleTitle")} testid="fwd-kind" /></div>
 
+  <ForwardDiagram
+    kind={form.kind}
+    listenPort={Number(form.listenPort)}
+    remoteBind={form.remoteBind}
+    destHost={form.destHost}
+    destPort={Number(form.destPort)}
+    serverName={serverName}
+  />
+
   {#if form.kind === "local"}
-    <p class="mb-1 text-meta text-muted">{t("fwd.hintLocal")}</p>
+    <p class="mb-1 mt-2 text-meta text-muted">{t("fwd.hintLocal")}</p>
   {:else if form.kind === "remote"}
-    <p class="mb-1 text-meta text-muted">{t("fwd.hintRemote")}</p>
+    <p class="mb-1 mt-2 text-meta text-muted">{t("fwd.hintRemote")}</p>
   {:else}
-    <p class="mb-1 text-meta text-muted">{t("fwd.hintSocks")}</p>
+    <p class="mb-1 mt-2 text-meta text-muted">{t("fwd.hintSocks")}</p>
   {/if}
 
   <div class="mt-2">

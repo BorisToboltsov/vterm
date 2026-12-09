@@ -81,10 +81,14 @@ export const rulesOf = (drafts: readonly ForwardDraft[]): ForwardRule[] => draft
 export const remoteBindOf = (r: Pick<ForwardRule, "kind" | "remoteBind">): string =>
   r.kind === "remote" ? r.remoteBind || "127.0.0.1" : "";
 
+/** A port as the UI prints it: a field still being typed reads as an em dash,
+ *  never as `NaN` — the list line and the editor's diagram share the wording. */
+export const portText = (p: number): string => (Number.isInteger(p) ? String(p) : "—");
+
 /** One line of the list: `127.0.0.1:5432 → 10.1.30.42:5432`, the rule in words.
  *  A field still being typed reads as an em dash, never as `NaN`. */
 export function routeText(r: Pick<ForwardRule, "kind" | "listenPort" | "destHost" | "destPort">): string {
-  const port = (p: number) => (Number.isInteger(p) ? String(p) : "—");
+  const port = portText;
   const listen = `127.0.0.1:${port(r.listenPort)}`;
   if (r.kind === "dynamic") return `${listen} ⇄ SOCKS5`;
   if (r.kind === "remote") return `server:${port(r.listenPort)} → ${r.destHost || "—"}:${port(r.destPort)}`;
