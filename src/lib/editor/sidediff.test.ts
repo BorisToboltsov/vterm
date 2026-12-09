@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { Text } from "@codemirror/state";
+import { ChangeSet, Text } from "@codemirror/state";
 import {
+  chunkAtLine,
   chunkMiddle,
   followPoint,
   followScroll,
@@ -12,11 +13,19 @@ import {
   scrollToMiddle,
   stepChunk,
   stripMarks,
+  takeLeft,
   type ChunkBox,
   type PaneScroll,
 } from "./sidediff";
 
 const doc = (lines: string[]) => Text.of(lines);
+
+/** The right side after chunk `i` of the two texts took the left side's lines. */
+function taken(a: string[], b: string[], i = 0) {
+  const [left, right] = [doc(a), doc(b)];
+  const chunks = lineChunks(left, right);
+  return { next: ChangeSet.of(takeLeft(left, chunks[i]), right.length).apply(right), chunks };
+}
 
 describe("lineChunks", () => {
   const base = ["services:", "  backend:", "    image: app:0.1", "    restart: unless-stopped", "    entrypoint: /app/run.sh", "  nginx:", "    ports:", "      - 443:443", "      - 80:80", "    restart: always"];
@@ -54,6 +63,104 @@ describe("lineChunks", () => {
 
   it("finds nothing between equal texts", () => {
     expect(lineChunks(doc(base), doc(base))).toEqual([]);
+  });
+});
+
+describe("takeLeft", () => {
+  it("puts the left side's text of a chunk where the right side's is — a changed line, several lines", () => {
+    expect(taken(["x: 1", "y: 2"], ["x: 3"]).next.toString()).toBe("x: 1\ny: 2");
+    expect(taken(["p: 3", "q: 4", "r: 5"], ["x: 1", "y: 2"]).next.toString()).toBe("p: 3\nq: 4\nr: 5");
+    // The lines around the chunk keep their own text and line breaks.
+    expect(taken(["a", "x: 1", "z", ""], ["a", "x: 3", "z", ""]).next.toString()).toBe("a\nx: 1\nz\n");
+  });
+
+  it("takes one chunk of several and leaves the others", () => {
+    const base = ["services:", "  backend:", "    image: app:0.1", "    restart: unless-stopped", "    entrypoint: /app/run.sh", "  nginx:", "    ports:", "      - 443:443", "      - 80:80", "    restart: always"];
+    const next = [...base];
+    next[2] = "    image: app:0.2";
+    next.splice(4, 0, "    deploy:", "      replicas: 2");
+    next.splice(10, 1);
+    const { next: after, chunks } = taken(base, next, 1);
+    expect(chunks.map((c) => c.kind)).toEqual(["mod", "add", "del"]);
+    expect(lineChunks(doc(base), after).map((c) => c.kind)).toEqual(["mod", "del"]);
+  });
+
+  it("removes what the right side added with its line breaks, and keeps the rest of the file as it was", () => {
+    expect(taken(["a", "b", ""], ["a", "x", "y", "b", ""]).next.toString()).toBe("a\nb\n");
+    expect(taken(["a", "b", ""], ["a", "b", "x", "y", ""]).next.toString()).toBe("a\nb\n");
+    // A file without a line break at its end.
+    expect(taken(["a", "b"], ["a", "b", "x", "y"]).next.toString()).toBe("a\nb");
+    expect(taken([""], ["x", "y", ""]).next.toString()).toBe("");
+  });
+
+  it("brings what the right side lacks — at the top, before a line, after the last one", () => {
+    expect(taken(["version: \"3.8\"", "services:", ""], ["services:", ""]).next.toString()).toBe("version: \"3.8\"\nservices:\n");
+    expect(taken(["a", "b", "c", ""], ["a", "b", ""]).next.toString()).toBe("a\nb\nc\n");
+    // The file ends without a line break: the lines come behind a new one.
+    expect(taken(["a", "b", "c"], ["a", "b"]).next.toString()).toBe("a\nb\nc");
+    expect(taken(["a", "b", "", "c", ""], ["a", "b", ""]).next.toString()).toBe("a\nb\n\nc\n");
+    expect(taken(["x", ""], [""]).next.toString()).toBe("x\n");
+    expect(taken(["x"], [""]).next.toString()).toBe("x");
+  });
+
+  it("brings an empty line of the left over as a line break", () => {
+    expect(taken(["a", "", "b", ""], ["a", "b", ""]).next.toString()).toBe("a\n\nb\n");
+  });
+
+  it("leaves the line at whose end the right side added text", () => {
+    expect(taken(["a", "b"], ["a", "b\nc"]).next.toString()).toBe("a\nb");
+    expect(taken(["listen 80;"], ["listen 80; # todo"]).next.toString()).toBe("listen 80;");
+  });
+
+  // Server ⇄ mine. Taking every chunk, the first each time, ends in the server's text.
+  it.each([
+    ["a changed line, two added, one removed", ["l1", "l2", "l3", "l4", "l5", ""], ["m1", "l2", "l3", "ins", "l4", "l5", "new", ""]],
+    ["the server has the last line, the file ends with a break", ["a", "b", "c", ""], ["a", "b", ""]],
+    ["the server has the last line, no break at the end", ["a", "b", "c"], ["a", "b"]],
+    ["mine has two lines in the middle", ["a", "b", ""], ["a", "x", "y", "b", ""]],
+    ["mine has the last two lines", ["a", "b", ""], ["a", "b", "x", "y"]],
+    ["the server has an empty line and one more", ["a", "b", "", "c", ""], ["a", "b", ""]],
+    ["the server has an empty line in the middle", ["a", "", "b", ""], ["a", "b", ""]],
+    ["mine is empty", ["x", ""], [""]],
+    ["the server is empty", [""], ["x", "y", ""]],
+    ["the server's one line has no break at its end", ["x"], [""]],
+    ["two lines become three", ["x: 1", "y: 2", ""], ["p: 3", "q: 4", "r: 5", ""]],
+    [
+      "a conflict: both changed a line, the server added the first line and kept one port",
+      ["version: \"3.8\"", "services:", "  backend:", "    image: app:0.3", "    restart: unless-stopped", "    entrypoint: /app/run.sh", "  nginx:", "    image: nginx:1.25", "    ports:", "      - 443:443", "      - 80:80", "    restart: always", ""],
+      ["services:", "  backend:", "    image: app:0.2", "    restart: unless-stopped", "    deploy:", "      replicas: 2", "    entrypoint: /app/run.sh", "  nginx:", "    image: nginx:1.27", "    ports:", "      - 443:443", "    restart: always", ""],
+    ],
+  ])("taken chunk by chunk, %s ends in the server's text", (_name, server, mine) => {
+    const a = doc(server);
+    let b = doc(mine);
+    let steps = 0;
+    for (let chunks = lineChunks(a, b); chunks.length > 0; chunks = lineChunks(a, b)) {
+      b = ChangeSet.of(takeLeft(a, chunks[0]), b.length).apply(b);
+      expect(++steps).toBeLessThan(12);
+    }
+    expect(b.toString()).toBe(a.toString());
+  });
+});
+
+describe("chunkAtLine", () => {
+  const chunks = [
+    { fromB: 2, toB: 3 },
+    { fromB: 4, toB: 6 },
+    { fromB: 10, toB: 10 },
+  ];
+
+  it("names the chunk the caret is in, or the line where the other side's text goes", () => {
+    expect(chunkAtLine(chunks, 2)).toBe(0);
+    expect(chunkAtLine(chunks, 5)).toBe(1);
+    expect(chunkAtLine(chunks, 10)).toBe(2);
+  });
+
+  it("past a chunk names the last one before the caret, before the first none", () => {
+    expect(chunkAtLine(chunks, 0)).toBe(-1);
+    expect(chunkAtLine(chunks, 3)).toBe(0);
+    expect(chunkAtLine(chunks, 7)).toBe(1);
+    expect(chunkAtLine(chunks, 12)).toBe(2);
+    expect(chunkAtLine([], 3)).toBe(-1);
   });
 });
 

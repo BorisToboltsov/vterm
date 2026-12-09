@@ -60,7 +60,7 @@ export interface WindowDeps {
   /** A tab's full title, and the name on its tab. */
   title: (tab: Tab) => string;
   alias: (tab: Tab) => string;
-  /** Whether a file of the session is being read or written now. */
+  /** Whether a file of the session is being read or written now, or waits in a diff dialog (ADR 0089). */
   editorBusy: (sessionId: string) => boolean;
   /** A database document of the tab is running a statement (ADR 0080). */
   dbBusy: (sessionId: string) => boolean;

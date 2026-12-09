@@ -55,6 +55,11 @@
 //     rest before the tab is placed, which is what lets its terminal take the
 //     session over and the backend let the held part go. A sync run of the tab
 //     is not stopped by its teardown when the tab was handed over.
+//  10. A file that waits in a diff dialog stays in its window (ADR 0089). What
+//     is typed on the dialog's right side is kept by the flow of the window that
+//     opened it, not by the document that travels with the tab: handed over, the
+//     tab would leave the typing behind, and the dialog would go on about a file
+//     it no longer has.
 //
 // 2, 6, 7 and 8 are the window flow's (page/windowflow, v1.25.3): the trip, a
 // tab dropped outside, an open window taking a tab and a pane moving whole are
@@ -115,6 +120,17 @@ function fn(src: string, name: string): string {
   return at < 0 ? "" : src.slice(at, src.indexOf("\n  }\n", at));
 }
 
+/** The text from `at` to the comma that ends its argument — brackets counted. */
+function argument(src: string, at: number): string {
+  let depth = 0;
+  for (let i = at; i < src.length; i++) {
+    if ("([{".includes(src[i])) depth++;
+    else if (")]}".includes(src[i])) depth--;
+    else if (src[i] === "," && depth === 0) return src.slice(at, i);
+  }
+  return "";
+}
+
 /** The block opened by `opener` (which ends in `{`), matched by brace depth. */
 function block(src: string, opener: string): string {
   const at = src.indexOf(opener);
@@ -134,6 +150,7 @@ const TERMINAL = "lib/terminal/Terminal.svelte";
 const LAYOUT = "lib/stores/layout.svelte.ts";
 const SESSION_API = "lib/api/session.ts";
 const FLOW = "lib/page/windowflow.svelte.ts";
+const EDITOR_FLOW = "lib/page/editorflow.svelte.ts";
 
 // ── 1: who ends a session ────────────────────────────────────────────────────
 
@@ -333,6 +350,25 @@ export function inFlightViolations(flow: string, packet: string, page: string): 
   return out;
 }
 
+// ── 10: a file waiting for review stays in its window ───────────────────────
+
+export function reviewHeldViolations(flow: string, page: string): string[] {
+  const out: string[] = [];
+  // Both dialogs: a diff's typed text lives in either.
+  const holds = block(code(flow), "holds(sid: string): boolean {");
+  for (const dialog of ["diffSave", "conflict"]) {
+    if (!new RegExp(`\\b${dialog}\\?\\.sid === sid`).test(holds)) {
+      out.push(`holds() forgets ${dialog}: a tab leaves with a diff's typed text behind`);
+    }
+  }
+  const c = code(page);
+  const at = c.indexOf("editorBusy: (sid) =>");
+  if (!/editors\.holds\(sid\)/.test(argument(c, at))) {
+    out.push("the page does not ask the editor flow whether a file of the tab waits in a diff");
+  }
+  return out;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("window guard", () => {
@@ -363,6 +399,10 @@ describe("window guard", () => {
 
   it("work in flight goes with its tab", () => {
     expect(inFlightViolations(raw(FLOW), raw(PACKET), raw(PAGE))).toEqual([]);
+  });
+
+  it("a file that waits in a diff dialog stays in its window", () => {
+    expect(reviewHeldViolations(raw(EDITOR_FLOW), raw(PAGE))).toEqual([]);
   });
 });
 
@@ -570,6 +610,15 @@ describe("window guard — catches what it exists for", () => {
     expect(
       mainOnlyViolations(mutate(page, "void windows.adoptHandoff();", ""), layout),
     ).toContain("a secondary window does not take over the tab it was opened for");
+  });
+
+  // ── 10: a file waiting for review ─────────────────────────────────────────
+  it("a tab that leaves with the typing of its diff behind", () => {
+    const flow = raw(EDITOR_FLOW);
+    expect(reviewHeldViolations(mutate(flow, "diffSave?.sid === sid || conflict?.sid === sid", "diffSave?.sid === sid"), raw(PAGE)))
+      .toContain("holds() forgets conflict: a tab leaves with a diff's typed text behind");
+    expect(reviewHeldViolations(flow, mutate(raw(PAGE), " || editors.holds(sid)", "")))
+      .toContain("the page does not ask the editor flow whether a file of the tab waits in a diff");
   });
 
   // ── 8: a pane arrives as it was ────────────────────────────────────────────

@@ -48,8 +48,9 @@
   import { loadLanguage } from "./editorlangs";
   import { editorTheme } from "./cmtheme";
   import { cspNonceExtension } from "./cspnonce";
+  import { clipboardKeymap } from "./editorclip";
+  import { followStep } from "./editorfollow";
   import { handleEditorSaveShortcut } from "./editorsave";
-  import { readClipboard, writeClipboard } from "../app/clipboard";
   import { activeTerminalTheme, settings } from "../settings/settings.svelte";
   import { setEditorContent, type EditorDoc } from "../stores/workspaces.svelte";
   import { collectImages, renderMarkdown } from "../markdown/markdown";
@@ -953,43 +954,6 @@
     return [lintGutter(), which];
   }
 
-  // CodeMirror lives in a contenteditable, so the global input clipboard handler
-  // skips it; and on WKWebView (no Edit menu) the native copy/paste accelerators
-  // are absent. Wire Cmd/Ctrl+C/X/V to the backend clipboard (clipboard.ts), as
-  // Terminal.svelte does for xterm. Returning true preventDefaults the keydown so
-  // the browser's own paste/copy event doesn't also fire (no double-handling).
-  function cmCopy(v: EditorView): boolean {
-    const { from, to } = v.state.selection.main;
-    const sel = v.state.sliceDoc(from, to);
-    if (sel) writeClipboard(sel);
-    return true;
-  }
-  function cmCut(v: EditorView): boolean {
-    if (doc.readOnly) return cmCopy(v);
-    const { from, to } = v.state.selection.main;
-    const sel = v.state.sliceDoc(from, to);
-    if (sel) {
-      writeClipboard(sel);
-      v.dispatch({ changes: { from, to, insert: "" } });
-    }
-    return true;
-  }
-  // Paste via `replaceSelection`, never a hand-rolled change plus a cursor offset
-  // measured on the clipboard string. CodeMirror normalizes line breaks on insert,
-  // so CRLF text (every multi-line paste from a Windows app) lands SHORTER in the
-  // document than the string it came from; a cursor computed from the raw string
-  // then points past the end and `state.update` throws before applying anything —
-  // a silent, total paste failure that only reproduces off macOS. Held by the
-  // lint rule `vterm/paste-caret`.
-  function cmPaste(v: EditorView): boolean {
-    if (doc.readOnly) return true;
-    void readClipboard().then((text) => {
-      if (!text) return;
-      v.dispatch(v.state.replaceSelection(text));
-    });
-    return true;
-  }
-
   onMount(() => {
     preview = isMarkdown; // markdown opens in preview by default
     if (doc.startView === "schema") pipeView = "schema";
@@ -1007,6 +971,7 @@
         indentOnInput(),
         highlightSelectionMatches(),
         multiCursor(),
+        clipboardKeymap(() => doc.readOnly),
         baseTheme,
         changeFlash(),
         foldC.of(folding(WORDS, foldsByIndent(doc.lang.kind))),
@@ -1036,11 +1001,9 @@
         lintC.of(lintExt()),
         themeC.of(editorTheme(activeTerminalTheme())),
         // The editor body owns Ctrl/Cmd+S, including focus in its toolbar or
-        // preview. Mod+C/X/V use the backend clipboard before the default keymap.
+        // preview. Mod+C/X/V use the backend clipboard before the default keymap
+        // (editorclip.ts).
         keymap.of([
-          { key: "Mod-c", run: cmCopy },
-          { key: "Mod-x", run: cmCut },
-          { key: "Mod-v", run: cmPaste },
           {
             key: "Mod-Shift-o",
             preventDefault: true,
@@ -1113,6 +1076,14 @@
     const line = view.state.doc.line(n);
     view.dispatch({ selection: { anchor: line.from + columnOffset(line.length, column) }, scrollIntoView: true });
   }
+
+  // The buffer replaced from outside the view (ADR 0089: typed in the save
+  // diff) — the view follows as one undo step, keeping the caret. Still holding
+  // the old text, it would write it back over the new on the next keystroke.
+  let followed = untrack(() => doc.extSeq ?? 0);
+  $effect(() => {
+    followed = followStep(followed, doc.extSeq ?? 0, view, untrack(() => doc.content));
+  });
 
   // A jump asked for once the file was open (v1.24: `file:line` clicked in
   // terminal output, a search hit on a file already open) — `gotoEditorLine`.

@@ -1,19 +1,43 @@
 <script lang="ts">
   // Two texts side by side, PyCharm's way (v1.36, `sidediff.ts`): each pane a
-  // read-only CodeMirror that scrolls on its own, the other following so their
-  // middles correspond; no blank padding on the side without lines — a thin line
-  // marks where the text goes — and a ribbon in the strip between the panes ties
-  // each chunk's two sides together. ↑/↓ (F7/⇧F7) step through the chunks; the
-  // strip on the right marks where they are, a click on a mark goes there.
+  // CodeMirror that scrolls on its own, the other following so their middles
+  // correspond; no blank padding on the side without lines — a thin line marks
+  // where the text goes — and a ribbon in the strip between the panes ties each
+  // chunk's two sides together. ↑/↓ (F7/⇧F7) step through the chunks; the strip
+  // on the right marks where they are, a click on a mark goes there.
   //
   // Used by `DiffModal` before a save and on a conflict. Long lines wrap: the
   // ribbons and the sync go by each line's own height, not by line numbers.
-  import { EditorState, Text, type Extension, type Range } from "@codemirror/state";
-  import { Decoration, EditorView, lineNumbers } from "@codemirror/view";
+  //
+  // The right side takes typing (ADR 0089): it is the file's text, the one to be
+  // written. What is typed there is reported (`onchange`), the differences are
+  // found again as the text changes — kept as decorations in the editors' state,
+  // so the caret and the undo history survive — and a button on each ribbon takes
+  // the left side's text for that difference. The left side is the reference and
+  // stays read-only.
+  import { Compartment, EditorSelection, EditorState, StateEffect, StateField, Text, type Range } from "@codemirror/state";
+  import { bracketMatching, indentOnInput } from "@codemirror/language";
+  import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+  import {
+    Decoration,
+    EditorView,
+    drawSelection,
+    highlightActiveLine,
+    keymap,
+    lineNumbers,
+    type DecorationSet,
+  } from "@codemirror/view";
   import { onDestroy, untrack } from "svelte";
   import { editorTheme } from "./cmtheme";
   import { cspNonceExtension } from "./cspnonce";
+  import { indentation } from "./editorbase";
+  import { clipboardKeymap } from "./editorclip";
+  import type { EditorLang } from "./editorlang";
+  import { loadLanguage } from "./editorlangs";
+  import { resolveIndent } from "./indent";
+  import { hasTemplates, jinjaLayer } from "./jinja";
   import {
+    chunkAtLine,
     chunkMiddle,
     followScroll,
     glideStep,
@@ -23,6 +47,7 @@
     scrollToMiddle,
     stepChunk,
     stripMarks,
+    takeLeft,
     type ChunkBox,
     type ChunkKind,
     type LineChunk,
@@ -33,7 +58,10 @@
   import { activeTerminalTheme } from "../settings/settings.svelte";
   import { reducedMotion } from "../ui/motion";
   import { tooltip } from "../actions/tooltip";
+  import { swallow } from "../api/diag";
+  import { baseName } from "../files/fspath";
   import Icon from "../ui/Icon.svelte";
+  import type { IconName } from "../ui/icons";
   import { t } from "../i18n";
 
   let {
@@ -41,6 +69,11 @@
     modified,
     originalLabel,
     modifiedLabel,
+    lang = null,
+    path = "",
+    editable = false,
+    chunk = null,
+    onchange,
   }: {
     /** Left side — what is on the server. */
     original: string;
@@ -48,10 +81,22 @@
     modified: string;
     originalLabel: string;
     modifiedLabel: string;
+    /** The file's language: both panes are highlighted as the editor is; null — plain text. */
+    lang?: EditorLang | null;
+    /** The file's path: its name and folder say how it indents and whether it holds templates. */
+    path?: string;
+    /** The right side takes typing, and starts with the caret at the first difference. */
+    editable?: boolean;
+    /** The button on each ribbon — its label and icon; it takes the left side's text for that difference. */
+    chunk?: { label: string; icon: IconName } | null;
+    /** The right side's text, each time it changed there. */
+    onchange?: (text: string) => void;
   } = $props();
 
   /** Width of the strip between the panes, where the ribbons run. */
   const GAP = 44;
+  /** How long after the last keystroke the differences are found again. */
+  const REDIFF_MS = 120;
 
   let hostA: HTMLDivElement | undefined = $state();
   let hostB: HTMLDivElement | undefined = $state();
@@ -63,7 +108,7 @@
 
   let chunks = $state.raw<LineChunk[]>([]);
   let boxes = $state.raw<ChunkBox[]>([]);
-  let ribbons = $state.raw<{ fill: string; edge: string; kind: ChunkKind }[]>([]);
+  let ribbons = $state.raw<{ fill: string; edge: string; kind: ChunkKind; index: number; y: number }[]>([]);
   let marks = $state.raw<StripMark[]>([]);
   let current = $state(-1);
 
@@ -72,12 +117,40 @@
   let glide = 0;
   let frame = 0;
   let opening = 0;
+  let diffTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** The grammar of the file, for each pane: it arrives after the panes. */
+  const langA = new Compartment();
+  const langB = new Compartment();
 
   const view = (side: Side) => (side === "a" ? viewA : viewB);
   const otherSide = (side: Side): Side => (side === "a" ? "b" : "a");
 
+  /**
+   * One pane's differences: set when they are found, they travel with the text
+   * until they are found again — a pane that takes typing must not be rebuilt
+   * to be re-marked, that would drop the caret and the undo history.
+   */
+  function diffDecorations() {
+    const set = StateEffect.define<DecorationSet>();
+    return {
+      set,
+      field: StateField.define<DecorationSet>({
+        create: () => Decoration.none,
+        update(deco, tr) {
+          let next = deco.map(tr.changes);
+          for (const e of tr.effects) if (e.is(set)) next = e.value;
+          return next;
+        },
+        provide: (f) => EditorView.decorations.from(f),
+      }),
+    };
+  }
+  const diffA = diffDecorations();
+  const diffB = diffDecorations();
+
   /** Changed lines, changed characters and the line where the other side's text goes. */
-  function decorations(doc: Text, side: Side, changed: readonly LineChunk[]): Extension {
+  function decorations(doc: Text, side: Side, changed: readonly LineChunk[]): DecorationSet {
     const ranges: Range<Decoration>[] = [];
     const lineClass = (i: number, cls: string) => ranges.push(Decoration.line({ class: cls }).range(doc.line(i + 1).from));
     for (const c of changed) {
@@ -94,7 +167,7 @@
         ranges.push(Decoration.mark({ class: "cm-sd-word" }).range(f, e));
       }
     }
-    return EditorView.decorations.of(Decoration.set(ranges, true));
+    return Decoration.set(ranges, true);
   }
 
   /** Tints from the theme's own status colours, so every theme reads them. */
@@ -111,7 +184,39 @@
     ".cm-sd-gap-below.cm-sd-del": { boxShadow: "inset 0 -1.5px 0 var(--color-bad)" },
   });
 
+  /** The left side's text of chunk `i` in place of the right side's. */
+  function takeChunk(i: number) {
+    const a = viewA;
+    const b = viewB;
+    const c = chunks[i];
+    if (!a || !b || !c) return;
+    b.dispatch({ changes: takeLeft(a.state.doc, c), scrollIntoView: true });
+    rediff();
+  }
+
+  /** The differences again, for the right side's text as it is now. */
+  function rediff() {
+    clearTimeout(diffTimer);
+    const a = viewA;
+    const b = viewB;
+    if (!a || !b) return;
+    const changed = lineChunks(a.state.doc, b.state.doc);
+    chunks = changed;
+    // The counter follows the caret: the difference it is in, or the last one before it.
+    current = chunkAtLine(changed, b.state.doc.lineAt(b.state.selection.main.head).number - 1);
+    a.dispatch({ effects: diffA.set.of(decorations(a.state.doc, "a", changed)) });
+    b.dispatch({ effects: diffB.set.of(decorations(b.state.doc, "b", changed)) });
+    onchange?.(b.state.doc.toString());
+    schedule();
+  }
+
+  function edited() {
+    clearTimeout(diffTimer);
+    diffTimer = setTimeout(rediff, REDIFF_MS);
+  }
+
   function editor(doc: Text, side: Side, changed: readonly LineChunk[], parent: HTMLElement): EditorView {
+    const live = editable && side === "b";
     return new EditorView({
       parent,
       state: EditorState.create({
@@ -120,18 +225,47 @@
           // Let CodeMirror's runtime style element pass the packaged-build CSP (cspnonce.ts).
           cspNonceExtension(),
           lineNumbers(),
-          EditorView.editable.of(false),
-          EditorState.readOnly.of(true),
+          EditorView.editable.of(live),
+          EditorState.readOnly.of(!live),
           EditorView.lineWrapping,
           editorTheme(activeTerminalTheme()),
           diffTheme,
-          decorations(doc, side, changed),
+          (side === "a" ? langA : langB).of(lang && hasTemplates(lang, path) ? jinjaLayer() : []),
+          (side === "a" ? diffA : diffB).field.init(() => decorations(doc, side, changed)),
+          // What the editor has for typing (ADR 0076), short of what a review does not need: completion, folding, lint.
+          ...(live
+            ? [
+                history(),
+                drawSelection(),
+                highlightActiveLine(),
+                bracketMatching(),
+                indentOnInput(),
+                indentation(resolveIndent(modified, lang?.kind ?? "plain", baseName(path), {}).info),
+                clipboardKeymap(() => false),
+                keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
+              ]
+            : []),
           EditorView.updateListener.of((u) => {
             if (u.geometryChanged || u.heightChanged || u.viewportChanged) schedule();
+            if (u.docChanged && live) edited();
           }),
         ],
       }),
     });
+  }
+
+  /** The grammar, for the panes built by `build` — unless they are gone by the time it arrives. */
+  function highlight(a: EditorView, b: EditorView) {
+    const kind = lang?.kind;
+    if (!kind) return;
+    const templates = lang && hasTemplates(lang, path) ? jinjaLayer() : [];
+    void loadLanguage(kind)
+      .then((ext) => {
+        if (viewA !== a || viewB !== b) return;
+        a.dispatch({ effects: langA.reconfigure([templates, ext]) });
+        b.dispatch({ effects: langB.reconfigure([templates, ext]) });
+      })
+      .catch(swallow("editor", "the language's grammar did not load: the comparison is shown as plain text"));
   }
 
   /** A chunk's span on one side, in document pixels. */
@@ -190,7 +324,15 @@
     boxes.forEach((box, i) => {
       const shown = { a0: box.a0 + dA, a1: box.a1 + dA, b0: box.b0 + dB, b1: box.b1 + dB };
       if (Math.max(shown.a1, shown.b1) < -4 || Math.min(shown.a0, shown.b0) > gapH + 4) return;
-      out.push({ fill: ribbonPath(shown, GAP), edge: ribbonEdges(shown, GAP), kind: chunks[i].kind });
+      // The ribbon's button stands where both sides of the chunk meet, the middle of their overlap.
+      const y = (Math.max(shown.a0, shown.b0) + Math.min(shown.a1, shown.b1)) / 2;
+      out.push({
+        fill: ribbonPath(shown, GAP),
+        edge: ribbonEdges(shown, GAP),
+        kind: chunks[i].kind,
+        index: i,
+        y: Math.max(12, Math.min(gapH - 12, y)),
+      });
     });
     ribbons = out;
   }
@@ -251,6 +393,7 @@
   }
 
   function teardown() {
+    clearTimeout(diffTimer);
     cancelAnimationFrame(glide);
     cancelAnimationFrame(frame);
     cancelAnimationFrame(opening);
@@ -273,10 +416,17 @@
     const listenB = () => scrolled("b");
     va.scrollDOM.addEventListener("scroll", listenA, { passive: true });
     vb.scrollDOM.addEventListener("scroll", listenB, { passive: true });
+    highlight(va, vb);
     // Open on the first change, as PyCharm does: a long file may start far from it.
     opening = requestAnimationFrame(() => {
       measure();
       if (changed.length) goTo(0);
+      if (editable) {
+        // The caret waits where the first difference is.
+        const at = changed.length ? b.line(Math.min(changed[0].fromB + 1, b.lines)).from : 0;
+        vb.dispatch({ selection: EditorSelection.cursor(at) });
+        vb.focus();
+      }
     });
     return () => {
       va.scrollDOM.removeEventListener("scroll", listenA);
@@ -349,23 +499,45 @@
   <div class="mb-1 grid text-xs text-muted" style:grid-template-columns="minmax(0,1fr) {GAP}px minmax(0,1fr) 10px">
     <span class="truncate">{originalLabel}</span>
     <span></span>
-    <span class="truncate">{modifiedLabel}</span>
+    <span class="flex min-w-0 items-center gap-2">
+      <span class="truncate">{modifiedLabel}</span>
+      {#if editable}
+        <!-- The right side takes typing: said once, by its label. -->
+        <span class="flex shrink-0 items-center gap-1" data-testid="diff-edit-hint"><Icon name="pencil" size={12} />{t("diff.editHint")}</span>
+      {/if}
+    </span>
   </div>
   <div
     class="grid min-h-0 flex-1 overflow-hidden rounded border border-edge text-sm"
     style:grid-template-columns="minmax(0,1fr) {GAP}px minmax(0,1fr) 10px"
   >
     <div bind:this={hostA} class="min-h-0 min-w-0 overflow-hidden" data-testid="diff-a"></div>
-    <div class="relative min-h-0 border-x border-edge" bind:clientHeight={gapH}>
+    <div class="relative min-h-0 border-x border-edge" bind:clientHeight={gapH} data-testid="diff-gap">
       <svg bind:this={gapEl} class="absolute inset-0 h-full w-full" aria-hidden="true">
         {#each ribbons as r, i (i)}
           <path d={r.fill} class={FILL[r.kind]} />
           <path d={r.edge} class="fill-none {EDGE[r.kind]}" stroke-width="1" />
         {/each}
       </svg>
+      {#if chunk}
+        {#each ribbons as r (r.index)}
+          <!-- The pointer does not take the caret out of the pane it is in; the keyboard reaches the button by Tab. -->
+          <button
+            type="button"
+            class="absolute left-1/2 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-edge bg-panel-alt text-muted hover:bg-edge hover:text-text"
+            style:top="{r.y}px"
+            style:transform="translate(-50%, -50%)"
+            aria-label={chunk.label}
+            use:tooltip={chunk.label}
+            data-testid="diff-take"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => takeChunk(r.index)}
+          ><Icon name={chunk.icon} size={13} /></button>
+        {/each}
+      {/if}
     </div>
     <div bind:this={hostB} class="min-h-0 min-w-0 overflow-hidden" data-testid="diff-b"></div>
-    <div class="relative min-h-0 border-l border-edge bg-panel" bind:clientHeight={stripH}>
+    <div class="relative min-h-0 border-l border-edge bg-panel" bind:clientHeight={stripH} data-testid="diff-strip">
       {#each marks as m (m.index)}
         <button
           type="button"

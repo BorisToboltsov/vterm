@@ -6,7 +6,8 @@
 // proportionally. So while a block scrolls past, one side stands still and the
 // ribbon fans out.
 //
-// Pure: the changed chunks as lines (from @codemirror/merge's diff), the ribbon's
+// Pure: the changed chunks as lines (from @codemirror/merge's diff), the change that takes the
+// left side's lines of a chunk into the right one and the chunk the caret names, the ribbon's
 // outline, the map from one pane's middle to the other's, where a following pane
 // moves to, which chunk ↑/↓ goes to, and the marks of the strip beside the panes.
 // `DiffPanes.svelte` measures the editors and draws.
@@ -26,6 +27,11 @@ export interface LineChunk {
   kind: ChunkKind;
   /** Changed text inside a `mod` chunk, as document offsets on each side. */
   words: { a: [number, number][]; b: [number, number][] };
+  /**
+   * The chunk's text on each side, as document positions — from its first change to its last:
+   * one is what the other should be.
+   */
+  span: { a: [number, number]; b: [number, number] };
 }
 
 /** The diff the merge view would show — same algorithm, same limit. */
@@ -51,8 +57,41 @@ export function lineChunks(a: Text, b: Text): LineChunk[] {
         if (ch.toB > ch.fromB) words.b.push([c.fromB + ch.fromB, c.fromB + ch.toB]);
       }
     }
-    return { fromA, toA, fromB, toB, kind, words };
+    // A chunk holds its changes relative to where it starts; the first's start and the last's end
+    // are its text. What stands between two of its changes is the same on both sides.
+    const first = c.changes[0];
+    const last = c.changes[c.changes.length - 1];
+    const span = {
+      a: [c.fromA + first.fromA, c.fromA + last.toA] as [number, number],
+      b: [c.fromB + first.fromB, c.fromB + last.toB] as [number, number],
+    };
+    return { fromA, toA, fromB, toB, kind, words, span };
   });
+}
+
+/**
+ * The change that puts the left side's text of `chunk` where the right side's is — the button
+ * on a ribbon takes the server's version of that difference (ADR 0089). The chunk's text is
+ * what differs there: replaced, it is the same on both sides, whatever the line breaks around it.
+ */
+export function takeLeft(a: Text, chunk: LineChunk): { from: number; to: number; insert: string } {
+  return { from: chunk.span.b[0], to: chunk.span.b[1], insert: a.sliceString(chunk.span.a[0], chunk.span.a[1]) };
+}
+
+/**
+ * The chunk the counter names when the right pane's caret stands on its 0-based line `line`:
+ * the one that holds the line, or the line where the other side's would go; past a chunk — the
+ * last one before the caret; before the first — none (-1).
+ */
+export function chunkAtLine(chunks: readonly Pick<LineChunk, "fromB" | "toB">[], line: number): number {
+  let last = -1;
+  for (let i = 0; i < chunks.length; i++) {
+    const { fromB, toB } = chunks[i];
+    if (line < fromB) break;
+    if (line < toB || (toB === fromB && line === fromB)) return i;
+    last = i;
+  }
+  return last;
 }
 
 /**
