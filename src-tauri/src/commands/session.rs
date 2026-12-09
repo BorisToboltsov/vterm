@@ -212,7 +212,7 @@ pub async fn connect_session(
     );
     let started = std::time::Instant::now();
     let connected = ssh::connect(
-        app,
+        app.clone(),
         session_id.clone(),
         &profile.host,
         profile.port,
@@ -298,11 +298,22 @@ pub async fn connect_session(
         .session_logins
         .locked()
         .insert(session_id.clone(), login);
+    let session = Arc::new(session);
     state
         .sessions
         .lock()
         .await
-        .insert(session_id, Arc::new(session));
+        .insert(session_id.clone(), session.clone());
+    // The profile's enabled forwarding rules rise with the session (ADR 0088);
+    // a rule that fails shows as failed in the panel, it never fails the connect.
+    crate::fwd::start_enabled(
+        &app,
+        &session,
+        &session_id,
+        &profile.forwards,
+        window.label(),
+    )
+    .await;
     Ok(outcome)
 }
 

@@ -1011,21 +1011,26 @@ mod tests {
     }
 
     /// Gate (v1.0.36): the app opens sockets of its own only for SSH (incl. the
-    /// user's proxy), for the explicit local access check, and for a database
+    /// user's proxy), for the explicit local access check, for a database
     /// (ADR 0080) — of this computer at its loopback or a socket, or the MySQL
-    /// relay's one-connection door. Any other module dialing out would break the
-    /// offline invariant (ADR 0004) silently — the network is only ever reached
-    /// on the user's behalf. A driver that dials by itself counts too
-    /// (`mysql_async::Conn::new`). Scans code and tests with comments stripped,
-    /// so docs may name the primitives.
+    /// relay's one-connection door — and for port forwarding (ADR 0088), whose
+    /// listeners bind only this machine's loopback and whose other sockets are
+    /// the tunnels the user's rules asked for. Any other module dialing out
+    /// would break the offline invariant (ADR 0004) silently — the network is
+    /// only ever reached on the user's behalf. A driver that dials by itself
+    /// counts too (`mysql_async::Conn::new`). Scans code and tests with comments
+    /// stripped, so docs may name the primitives.
     #[test]
-    fn app_originated_sockets_live_only_in_ssh_netcheck_and_db() {
+    fn app_originated_sockets_live_only_in_ssh_netcheck_db_and_fwd() {
         const ALLOWED: &[&str] = &[
             "ssh.rs",
             "netcheck.rs",
             "db/net.rs",
             "db/relay.rs",
             "db/my.rs",
+            "fwd/mod.rs",
+            "fwd/listener.rs",
+            "fwd/socks5.rs",
         ];
         const PRIMITIVES: &[&str] = &[
             "TcpStream::connect",
@@ -1069,7 +1074,7 @@ mod tests {
         }
         assert!(
             offenders.is_empty(),
-            "sockets opened outside ssh.rs/netcheck.rs/db (offline invariant): {offenders:?}"
+            "sockets opened outside ssh.rs/netcheck.rs/db/fwd (offline invariant): {offenders:?}"
         );
     }
 }

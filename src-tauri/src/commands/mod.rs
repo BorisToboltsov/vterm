@@ -11,6 +11,7 @@ pub mod chrome;
 pub mod db;
 pub mod drivers;
 pub mod editor;
+pub mod fwd;
 pub mod recording;
 pub mod scenarios;
 pub mod session;
@@ -39,6 +40,7 @@ const BRIDGE: &[(&str, &str)] = &[
     ("db.rs", include_str!("db.rs")),
     ("drivers.rs", include_str!("drivers.rs")),
     ("editor.rs", include_str!("editor.rs")),
+    ("fwd.rs", include_str!("fwd.rs")),
     ("recording.rs", include_str!("recording.rs")),
     ("scenarios.rs", include_str!("scenarios.rs")),
     ("session.rs", include_str!("session.rs")),

@@ -491,6 +491,7 @@ mod tests {
             default_login: String::new(),
             ask_login: false,
             databases: Vec::new(),
+            forwards: Vec::new(),
         }
     }
 

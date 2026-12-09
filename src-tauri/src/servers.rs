@@ -33,6 +33,7 @@ fn add_persisted(
 #[tauri::command]
 pub fn add_server(profile: NewServerProfile, state: State<AppState>) -> AppResult<ServerProfile> {
     let (logins, _) = crate::model::merge_logins(&[], profile.logins)?;
+    crate::model::valid_forwards(&profile.forwards)?;
     let created = ServerProfile {
         id: uuid_like(),
         alias: profile.alias,
@@ -59,6 +60,7 @@ pub fn add_server(profile: NewServerProfile, state: State<AppState>) -> AppResul
         default_login: profile.default_login,
         ask_login: profile.ask_login,
         databases: Vec::new(),
+        forwards: profile.forwards,
     };
     let mut servers = state.servers.locked();
     add_persisted(&mut servers, created, store::save_servers)
@@ -190,10 +192,11 @@ mod tests {
 }
 
 #[tauri::command]
-pub fn update_server(
+pub async fn update_server(
+    app: tauri::AppHandle,
     id: String,
     profile: NewServerProfile,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> AppResult<ServerProfile> {
     let gone;
     let snapshot = {
@@ -201,6 +204,7 @@ pub fn update_server(
         match servers.iter_mut().find(|s| s.id == id) {
             Some(server) => {
                 let (logins, removed) = crate::model::merge_logins(&server.logins, profile.logins)?;
+                crate::model::valid_forwards(&profile.forwards)?;
                 gone = removed;
                 server.logins = logins;
                 server.default_login = profile.default_login;
@@ -222,6 +226,7 @@ pub fn update_server(
                 server.path_sync = profile.path_sync;
                 server.icon = profile.icon;
                 server.icon_color = profile.icon_color;
+                server.forwards = profile.forwards;
             }
             None => return Err(AppError::UnknownServer),
         }
@@ -235,10 +240,14 @@ pub fn update_server(
             "a removed login's saved passwords were not removed from the keychain",
         );
     }
-    snapshot
+    let saved = snapshot
         .into_iter()
         .find(|s| s.id == id)
-        .ok_or(AppError::UnknownServer)
+        .ok_or(AppError::UnknownServer)?;
+    // The rules this profile now carries reach the server's live sessions
+    // (ADR 0088): the form's road to them, `set_server_forwards` is the panel's.
+    crate::fwd::sync_server(&app, &state, &id, &saved.forwards).await;
+    Ok(saved)
 }
 
 /// Add a login to a server — a user typed for one connection and kept with

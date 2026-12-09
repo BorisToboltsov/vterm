@@ -15,9 +15,10 @@ export type DockSide = "left" | "right" | "bottom";
 export const DOCK_SIDES: readonly DockSide[] = ["left", "right", "bottom"];
 
 /** Every tool panel. `servers` is the saved-server tree, `scenarios` the
- *  recipe library (ADR 0071) and `db` the databases (ADR 0080); the rest need a session. */
-export type PanelId = "servers" | "db" | "files" | "git" | "docker" | "k8s" | "ci" | "scenarios" | "ai";
-export const PANEL_IDS: readonly PanelId[] = ["servers", "db", "files", "git", "docker", "k8s", "ci", "scenarios", "ai"];
+ *  recipe library (ADR 0071), `db` the databases (ADR 0080) and `fwd` the
+ *  port forwarding (ADR 0088); the rest need a session. */
+export type PanelId = "servers" | "db" | "files" | "git" | "docker" | "k8s" | "ci" | "scenarios" | "ai" | "fwd";
+export const PANEL_IDS: readonly PanelId[] = ["servers", "db", "files", "git", "docker", "k8s", "ci", "scenarios", "ai", "fwd"];
 
 export const isPanelId = (v: unknown): v is PanelId =>
   typeof v === "string" && (PANEL_IDS as readonly string[]).includes(v);
@@ -92,7 +93,7 @@ export const BOTTOM_MAX_SHARE = 0.6;
 const DEFAULT_PANELS: Record<DockSide, PanelId[]> = {
   left: ["servers", "db"],
   right: ["files", "git", "ai"],
-  bottom: ["docker", "k8s", "ci", "scenarios"],
+  bottom: ["docker", "k8s", "ci", "scenarios", "fwd"],
 };
 
 const DEFAULT_COLLAPSED: Record<DockSide, boolean> = {

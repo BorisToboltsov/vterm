@@ -37,6 +37,8 @@ export const JOURNAL_SOURCES = [
   "settings",
   "update",
   "windows",
+  // Port forwarding over the session's SSH connection (ADR 0088).
+  "fwd",
   // The app itself: start-up, exit, an internal error (ADR 0063).
   "app",
 ] as const;

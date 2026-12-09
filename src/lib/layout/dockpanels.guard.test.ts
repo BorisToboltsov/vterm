@@ -143,6 +143,7 @@ describe("dock panel guard", () => {
       "DockerPanel",
       "K8sPanel",
       "CiPanel",
+      "FwdPanel",
     ]) {
       expect(instance(host, component), `${component} gets a visible prop`).toMatch(
         /(?:^|\s)(?:\{visible\}|visible=\{visible\})/m,
@@ -175,7 +176,7 @@ describe("dock panel guard", () => {
     // found no session, and the panel said "Docker unavailable" until Retry —
     // on Windows, where ConPTY spawns slowly, every time. Local tabs have a real
     // connecting → connected status; every kind waits for it.
-    for (const component of ["GitPanel", "DockerPanel", "K8sPanel", "CiPanel"]) {
+    for (const component of ["GitPanel", "DockerPanel", "K8sPanel", "CiPanel", "FwdPanel"]) {
       const tag = instance(host, component);
       expect(tag, `${component} gets the dock's sessionReady`).toMatch(
         /(?:^|\s)(?:\{sessionReady\}|sessionReady=\{sessionReady\})/m,

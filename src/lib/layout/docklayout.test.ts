@@ -146,7 +146,7 @@ describe("defaultDocks", () => {
     const d = defaultDocks();
     expect(d.left.panels).toEqual(["servers", "db"]);
     expect(d.right.panels).toEqual(["files", "git", "ai"]);
-    expect(d.bottom.panels).toEqual(["docker", "k8s", "ci", "scenarios"]);
+    expect(d.bottom.panels).toEqual(["docker", "k8s", "ci", "scenarios", "fwd"]);
     expect(d.left.collapsed).toBe(false);
     expect(d.right.collapsed).toBe(true);
     expect(d.bottom.collapsed).toBe(true);
@@ -164,7 +164,7 @@ describe("sanitizeDocks", () => {
   it("keeps a valid layout as it is", () => {
     const d = defaultDocks();
     d.left.panels = ["servers", "db", "docker"];
-    d.bottom.panels = ["k8s", "ci", "scenarios"];
+    d.bottom.panels = ["k8s", "ci", "scenarios", "fwd"];
     d.bottom.active = "k8s";
     d.left.active = "docker";
     d.bottom.collapsed = false;
@@ -182,7 +182,7 @@ describe("sanitizeDocks", () => {
     expect(d.left.panels).toEqual(["servers", "git", "db"]);
     expect(d.right.panels).toEqual(["files"]);
     // CI and Scenarios are missing from the stored layout: they come back into their own dock.
-    expect(d.bottom.panels).toEqual(["docker", "k8s", "ai", "ci", "scenarios"]);
+    expect(d.bottom.panels).toEqual(["docker", "k8s", "ai", "ci", "scenarios", "fwd"]);
     expectWellFormed(d);
   });
 
@@ -194,7 +194,7 @@ describe("sanitizeDocks", () => {
       bottom: { panels: [] },
     });
     expect(d.right.panels).toEqual(["files", "git", "ai"]);
-    expect(d.bottom.panels).toEqual(["docker", "k8s", "ci", "scenarios"]);
+    expect(d.bottom.panels).toEqual(["docker", "k8s", "ci", "scenarios", "fwd"]);
     expectWellFormed(d);
   });
 
@@ -283,7 +283,7 @@ describe("loadDocks", () => {
     expect(d.right.active).toBe("git");
     // The right dock always started collapsed before 1.1; the new docks do too.
     expect(d.right.collapsed).toBe(true);
-    expect(d.bottom.panels).toEqual(["docker", "k8s", "ci", "scenarios"]);
+    expect(d.bottom.panels).toEqual(["docker", "k8s", "ci", "scenarios", "fwd"]);
     expectWellFormed(d);
   });
 
@@ -329,7 +329,7 @@ describe("movePanel", () => {
     const before = defaultDocks();
     const d = movePanel(before, "docker", "right");
     expect(d.right.panels).toEqual(["files", "git", "ai", "docker"]);
-    expect(d.bottom.panels).toEqual(["k8s", "ci", "scenarios"]);
+    expect(d.bottom.panels).toEqual(["k8s", "ci", "scenarios", "fwd"]);
     expect(d.right.active).toBe("docker");
     expect(d.right.collapsed).toBe(false);
     expectWellFormed(d);
@@ -373,6 +373,7 @@ describe("movePanel", () => {
     d = movePanel(d, "k8s", "right");
     d = movePanel(d, "ci", "right");
     d = movePanel(d, "scenarios", "right");
+    d = movePanel(d, "fwd", "right");
     expect(d.bottom.panels).toEqual([]);
     expect(d.bottom.active).toBeNull();
     expectWellFormed(d);
@@ -491,7 +492,7 @@ describe("insertionIndex", () => {
 
 describe("hidden panels", () => {
   it("lets every panel be hidden except the server tree", () => {
-    expect(HIDEABLE_PANELS).toEqual(["db", "files", "git", "docker", "k8s", "ci", "scenarios", "ai"]);
+    expect(HIDEABLE_PANELS).toEqual(["db", "files", "git", "docker", "k8s", "ci", "scenarios", "ai", "fwd"]);
     expect(canHidePanel("docker")).toBe(true);
     expect(canHidePanel("servers")).toBe(false);
   });
@@ -550,8 +551,8 @@ describe("hidden panels", () => {
 
   it("leaves a dock with nothing to show when all its panels are hidden", () => {
     const d = defaultDocks();
-    expect(availablePanels(d.bottom, true, ["docker", "k8s", "ci", "scenarios"])).toEqual([]);
-    expect(shownPanel(d.bottom, true, ["docker", "k8s", "ci", "scenarios"])).toBeNull();
+    expect(availablePanels(d.bottom, true, ["docker", "k8s", "ci", "scenarios", "fwd"])).toEqual([]);
+    expect(shownPanel(d.bottom, true, ["docker", "k8s", "ci", "scenarios", "fwd"])).toBeNull();
   });
 });
 
@@ -561,7 +562,7 @@ describe("previewPanels", () => {
     expect(previewPanels(d, "docker", null)).toEqual({
       left: ["servers", "db"],
       right: ["files", "git", "ai"],
-      bottom: ["docker", "k8s", "ci", "scenarios"],
+      bottom: ["docker", "k8s", "ci", "scenarios", "fwd"],
     });
   });
 
@@ -570,7 +571,7 @@ describe("previewPanels", () => {
     expect(previewPanels(d, "docker", { side: "right", index: 1 })).toEqual({
       left: ["servers", "db"],
       right: ["files", "docker", "git", "ai"],
-      bottom: ["k8s", "ci", "scenarios"],
+      bottom: ["k8s", "ci", "scenarios", "fwd"],
     });
   });
 

@@ -9,7 +9,9 @@
   import KeyGenModal from "../utilities/KeyGenModal.svelte";
   import ServerIconPicker from "./ServerIconPicker.svelte";
   import ExtraLogins from "./ExtraLogins.svelte";
+  import ForwardRules from "./ForwardRules.svelte";
   import { defaultAfter, draftsOf, draftsProblem, FIRST, newDraft, otherLogins, type LoginDraft } from "./logins";
+  import { forwardsOf, forwardsProblem, forwardsSummary, rulesOf, type ForwardDraft } from "./forwards";
   import DisclosureRow from "../ui/DisclosureRow.svelte";
   import SegmentedControl from "../ui/SegmentedControl.svelte";
   import Icon from "../ui/Icon.svelte";
@@ -128,6 +130,10 @@
   let proxyOpen = $state(false);
   let recordingOpen = $state(false);
   let terminalOpen = $state(false);
+  // The forwarding rules (ADR 0088): a section of the form, drafted like the
+  // logins; the panel edits the same list through its own road.
+  let forwards = $state<ForwardDraft[]>([]);
+  let forwardsOpen = $state(false);
   const shownTags = $derived(previewTags(tagsInput));
   const PROXY_KIND_LABEL = {
     jump: "page.proxyKindJump",
@@ -144,7 +150,7 @@
   );
 
   function foldSections() {
-    appearanceOpen = proxyOpen = recordingOpen = terminalOpen = false;
+    appearanceOpen = proxyOpen = recordingOpen = terminalOpen = forwardsOpen = false;
   }
   // Set on a failed submit so empty required fields light up; cleared per field
   // as the user types (derived below) and reset when the form (re)opens.
@@ -196,6 +202,7 @@
     extraLogins = [];
     defaultLogin = FIRST;
     askLogin = false;
+    forwards = [];
     group = prefillGroup;
     tagsInput = "";
     icon = "";
@@ -228,6 +235,7 @@
     extraLogins = draftsOf(server).slice(1);
     defaultLogin = server.defaultLogin ?? FIRST;
     askLogin = !!server.askLogin;
+    forwards = forwardsOf(server);
     group = server.group ?? "";
     tagsInput = server.tags.join(", ");
     icon = server.icon;
@@ -269,6 +277,7 @@
       .map((d) => ({ ...d, id: ids.get(d.id)!, secret: "", hasSavedPassword: false, hasSavedSudo: false }));
     defaultLogin = ids.get(server.defaultLogin) ?? FIRST;
     askLogin = !!server.askLogin;
+    forwards = forwardsOf(server);
     group = server.group ?? "";
     tagsInput = server.tags.join(", ");
     icon = server.icon;
@@ -322,6 +331,10 @@
     if (proxyBad) proxyOpen = true;
     if (!alias.trim() || !isValidHost(host) || !isValidPort(port) || proxyBad) return;
     if (draftsProblem(extraLogins)) return;
+    if (forwardsProblem(forwards)) {
+      forwardsOpen = true;
+      return;
+    }
     const tags = parseTags(tagsInput);
     // Secrets never live on the profile — the saved-secret hint is true when one
     // is already stored or the user just typed one (persisted via saveProxySecret).
@@ -359,6 +372,7 @@
       logins: otherLogins(extraLogins),
       defaultLogin: defaultAfter(extraLogins, defaultLogin),
       askLogin: askLogin && extraLogins.length > 0,
+      forwards: rulesOf(forwards),
     };
     const serverSecret = secret;
     // Each other login's typed secret, saved under its own keychain scope after the profile.
@@ -764,6 +778,25 @@
             </label>
           {/if}
         </fieldset>
+      </div>
+    {/if}
+
+    <!-- ── Forwarding: the server's port-forwarding rules (ADR 0088) ── -->
+    <DisclosureRow
+      variant="list"
+      bind:open={forwardsOpen}
+      label={t("page.groupForwarding")}
+      testid="server-section-forwarding"
+    >
+      {#snippet preview()}
+        <span class="truncate text-muted" data-testid="server-forwards-preview">
+          {t("fwd.summary", { total: forwardsSummary(forwards).total, enabled: forwardsSummary(forwards).enabled })}
+        </span>
+      {/snippet}
+    </DisclosureRow>
+    {#if forwardsOpen}
+      <div class="pb-1 pt-2 text-xs text-text">
+        <ForwardRules bind:drafts={forwards} {submitted} />
       </div>
     {/if}
 

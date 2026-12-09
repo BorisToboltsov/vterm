@@ -99,6 +99,12 @@ export default defineConfig({
         "src/lib/k8s/K8sDetailModal.svelte",
         "src/lib/k8s/K8sTextModal.svelte",
         "src/lib/k8s/K8sSettings.svelte",
+        // Forwarding panel and its editors (ADR 0088) — UI shells over pure
+        // forwards.ts (drafts, problems, routes, ssh lines — covered in
+        // forwards.test.ts); the panel's own flow is covered by FwdPanel.test.ts.
+        "src/lib/fwd/FwdPanel.svelte",
+        "src/lib/fwd/ForwardModal.svelte",
+        "src/lib/servers/ForwardRules.svelte",
         // Add/edit server form — UI shell over the server api + native key picker
         // (extracted from +page.svelte in Phase 18.4.2).
         "src/lib/servers/ServerFormModal.svelte",

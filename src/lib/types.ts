@@ -76,6 +76,55 @@ export interface ServerProfile {
   askLogin: boolean;
   /** The databases this server reaches (ADR 0080; mirrors model.rs `DbProfile`). */
   databases: DbProfile[];
+  /** The port-forwarding rules of this server (ADR 0088; mirrors model.rs
+   *  `ForwardRule`). They run on its sessions and die with them. A profile
+   *  saved before the feature reads as none. */
+  forwards?: ForwardRule[];
+}
+
+/** Which way a forwarding rule's tunnel runs (ADR 0088; mirrors model.rs `ForwardKind`). */
+export type ForwardKind = "local" | "remote" | "dynamic";
+
+/** How a rule stands on its session (mirrors fwd/mod.rs `RuleState`). */
+export type ForwardRuleState = "active" | "stopped" | "failed";
+
+/**
+ * A rule as the panel sees it (mirrors fwd/mod.rs `ForwardState`): what it is,
+ * how it stands right now, and why if it failed.
+ */
+export interface ForwardState {
+  id: string;
+  kind: ForwardKind;
+  enabled: boolean;
+  listenPort: number;
+  remoteBind: string | null;
+  destHost: string;
+  destPort: number;
+  state: ForwardRuleState;
+  /** `port-in-use`, `listen-failed`, `server-refused` — worded by `whyKey`. */
+  why: string | null;
+  /** Connections carried right now. */
+  connections: number;
+}
+
+/**
+ * A port-forwarding rule of a server (ADR 0088; mirrors model.rs `ForwardRule`).
+ * `listenPort` is the port the rule opens: on this machine for `local`/
+ * `dynamic` (always 127.0.0.1), on the server for `remote` (bound to
+ * `remoteBind`, defaulting to its loopback). The destination is as the far
+ * side sees it — the server for `local`, this machine for `remote`, unused for
+ * `dynamic` (the application picks it per connection).
+ */
+export interface ForwardRule {
+  id: string;
+  kind: ForwardKind;
+  /** Raised with every session of this server, not by hand. */
+  enabled: boolean;
+  listenPort: number;
+  /** Where the server binds a `remote` port: `127.0.0.1` (default) or `0.0.0.0`. */
+  remoteBind: string | null;
+  destHost: string;
+  destPort: number;
 }
 
 /** Which database server a profile speaks to (mirrors model.rs `DbKind`). */
@@ -311,6 +360,8 @@ export interface NewServerProfile {
   logins: Pick<ServerLogin, "id" | "username" | "authMethod" | "keyPath">[];
   defaultLogin: string;
   askLogin: boolean;
+  /** The port-forwarding rules (ADR 0088), in full — no secrets ride on them. */
+  forwards?: ForwardRule[];
 }
 
 /** Metadata about a stored session recording (from its asciicast header). */
