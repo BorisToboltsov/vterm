@@ -101,6 +101,15 @@ if (typeof Element !== "undefined" && !Element.prototype.getAnimations) {
   };
 }
 
+// jsdom gives rectangles to elements but not to ranges. CodeMirror asks a text
+// range for its rectangles when it measures an editor that draws its own
+// selection (the pane of the save diff that takes typing, DiffPanes); asked and
+// not answered, the measure throws outside every test.
+if (typeof Range !== "undefined" && !Range.prototype.getClientRects) {
+  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  Range.prototype.getBoundingClientRect = () => new DOMRect();
+}
+
 const storage = new MemoryStorage();
 Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });
 if (typeof window !== "undefined") {

@@ -95,6 +95,12 @@ export interface EditorDoc {
    *  file was open (the same line twice is two jumps). */
   gotoSeq?: number;
   /**
+   * Bumped by `replaceEditorContent` (ADR 0089): the buffer changed outside
+   * the view — typed in the save diff — and the editor follows it, as one
+   * undo step.
+   */
+  extSeq?: number;
+  /**
    * Git HEAD version of the file, set when opened from the git panel. Its
    * presence turns the editor into an **editable inline diff** (CodeMirror
    * `unifiedMergeView`) against this base — undefined for ordinary file opens.
@@ -421,6 +427,27 @@ export function failEditor(sessionId: string, id: string, message: string): void
 /** Live edit from the editor component. */
 export function setEditorContent(sessionId: string, id: string, content: string): void {
   updateDoc(sessionId, id, { content });
+}
+
+/**
+ * The buffer replaced from outside its editor (ADR 0089: typed in the save
+ * diff, merged in a conflict). The document takes the text at once and bumps
+ * `extSeq`: its view follows as one undo step — an editor still holding the
+ * old text would write it back over the new on the next keystroke.
+ */
+export function replaceEditorContent(sessionId: string, id: string, content: string): void {
+  const doc = peekWorkspace(sessionId)?.editors.find((e) => e.id === id);
+  if (!doc) return;
+  updateDoc(sessionId, id, { content, extSeq: (doc.extSeq ?? 0) + 1 });
+}
+
+/**
+ * The buffer already is what the server holds (ADR 0089): a conflict merged
+ * to the server's version is no unsaved change. The read's text and hash
+ * become the base, and the next save is checked against them.
+ */
+export function adoptEditorBase(sessionId: string, id: string, file: Pick<TextFile, "content" | "sha256">): void {
+  updateDoc(sessionId, id, { content: file.content, baseContent: file.content, baseSha256: file.sha256, saveIssue: "none" });
 }
 
 /** A database console's text (ADR 0080): it is the console's own, never "unsaved". */

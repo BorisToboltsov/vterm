@@ -86,7 +86,7 @@ export function selectedText(node: Editable): string {
  *  a textarea normalizes CRLF to LF in its value (HTML spec), so a multi-line
  *  paste from a Windows clipboard is shorter than the string handed in and
  *  `start + text.length` would land past the end. Same trap as CodeMirror's
- *  insert normalization in EditorTab's `cmPaste`. */
+ *  insert normalization in the editors' `cmPaste` (editor/editorclip.ts). */
 export function replaceSelection(node: Editable, text: string): void {
   const range = selectionRange(node);
   if (range) {

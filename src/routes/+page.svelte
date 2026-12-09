@@ -2139,7 +2139,9 @@
   const windows = createWindowFlow({
     title: tabTitle,
     alias: tabAlias,
-    editorBusy: (sid) => getWorkspace(sid).editors.some((ed) => ed.loading || ed.id === editors.savingId),
+    // A diff dialog holds the file too: what is typed in it lives in this window's flow (ADR 0089).
+    editorBusy: (sid) =>
+      getWorkspace(sid).editors.some((ed) => ed.loading || ed.id === editors.savingId) || editors.holds(sid),
     dbBusy: (sid) => dbRunning(sid),
     snapshot: async (sid, sent) => (await termRefs[sid]?.snapshot?.(sent)) ?? null,
     carried: (sid) => ({
@@ -4787,38 +4789,61 @@
   oncancel={() => editors.cancelSudo()}
 />
 
-<!-- Pre-save diff: server version ⇄ what we'll write (settings-gated) -->
+<!-- Pre-save diff: server version ⇄ what we'll write (settings-gated). The right
+     pane takes typing; it is written as it stands (ADR 0089). -->
 <DiffModal
   open={!!editors.diffSave}
   title={editors.diffSave ? t("editor.diffSaveTitle", { name: editors.diffSave.doc.name }) : ""}
-  original={editors.diffSave?.doc.baseContent ?? ""}
-  modified={editors.diffSave?.doc.content ?? ""}
+  original={editors.diffSave?.base ?? ""}
+  modified={editors.diffSave?.text ?? ""}
   originalLabel={t("editor.serverVersion")}
   modifiedLabel={t("editor.yourVersion")}
+  lang={editors.diffSave?.doc.lang}
+  path={editors.diffSave?.doc.path}
+  editable
+  chunk={{ label: t("diff.revertChunk"), icon: "history" }}
+  onchange={(text) => editors.setDiffDraft(text)}
+  onconfirm={() => void editors.confirmDiffSave()}
   onclose={() => editors.cancelDiffSave()}
 >
+  {#if editors.diffSaveEmpty}
+    <span class="mr-auto text-meta text-muted" data-testid="diff-nothing">{t("diff.nothingToSave")}</span>
+  {/if}
   <button
     class="rounded px-3 py-1 text-sm text-muted hover:text-text"
+    use:tooltip={t("diff.cancelHint")}
     onclick={() => editors.cancelDiffSave()}>{t("common.cancel")}</button
   >
   <button
-    class="rounded bg-green-600 px-3 py-1 text-sm font-medium text-white hover:bg-green-500"
-    onclick={() => editors.confirmDiffSave()}>{t("editor.save")}</button
+    class="rounded bg-green-600 px-3 py-1 text-sm font-medium text-white hover:bg-green-500 disabled:cursor-not-allowed disabled:opacity-40"
+    disabled={editors.diffSaveEmpty}
+    onclick={() => void editors.confirmDiffSave()}>{t("editor.save")}</button
   >
 </DiffModal>
 
-<!-- Conflict: the file changed on the server since it was opened -->
+<!-- Conflict: the file changed on the server since it was opened. The right
+     pane takes typing; "Overwrite" writes it against the version on the left. -->
 <DiffModal
   open={!!editors.conflict}
   title={editors.conflict ? t("editor.conflictTitle", { name: editors.conflict.doc.name }) : ""}
-  original={editors.conflict?.serverText ?? ""}
-  modified={editors.conflict?.doc.content ?? ""}
+  original={editors.conflict?.base ?? ""}
+  modified={editors.conflict?.text ?? ""}
   originalLabel={t("editor.serverNow")}
   modifiedLabel={t("editor.yourVersion")}
+  lang={editors.conflict?.doc.lang}
+  path={editors.conflict?.doc.path}
+  editable
+  chunk={{ label: t("diff.takeFromServer"), icon: "arrowRight" }}
+  onchange={(text) => editors.setConflictDraft(text)}
+  onconfirm={() => editors.overwriteConflict()}
   onclose={() => editors.cancelConflict()}
 >
+  {#if editors.conflictEmpty}
+    <span class="mr-auto text-meta text-muted" data-testid="diff-nothing">{t("diff.nothingToOverwrite")}</span>
+  {/if}
   <button
     class="rounded px-3 py-1 text-sm text-muted hover:text-text"
+    use:tooltip={t("diff.cancelHint")}
     onclick={() => editors.cancelConflict()}>{t("common.cancel")}</button
   >
   <button
@@ -4826,7 +4851,8 @@
     onclick={() => editors.reopenConflict()}>{t("editor.reopen")}</button
   >
   <button
-    class="rounded bg-danger px-3 py-1 text-sm text-panel-alt hover:opacity-90"
+    class="rounded bg-danger px-3 py-1 text-sm text-panel-alt hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+    disabled={editors.conflictEmpty}
     onclick={() => editors.overwriteConflict()}>{t("editor.overwrite")}</button
   >
 </DiffModal>

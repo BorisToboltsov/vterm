@@ -16,6 +16,10 @@
 //   7. The script that vendors them takes each source at one commit and checks
 //      its SHA-256 before writing anything — a source replaced upstream cannot
 //      slip into the repository (CodeQL #497).
+//   8. A buffer replaced from outside the view reaches the view as one change
+//      (ADR 0089). What is typed in the save diff goes to the document first and
+//      to the view after; a view left on the old text writes it back over the new
+//      on its next keystroke.
 //
 // Every check is a function over source text with comments stripped, and the
 // second `describe` shows each one catching the violation it exists for.
@@ -83,6 +87,21 @@ export function oneChangeFormat(editorTab: string): string[] {
   return out;
 }
 
+export function followsItsBuffer(store: string, editorTab: string, follow: string): string[] {
+  const out: string[] = [];
+  if (!/extSeq: \(doc\.extSeq \?\? 0\) \+ 1/.test(fnBody(code(store), "replaceEditorContent"))) {
+    out.push("replaceEditorContent does not say that the buffer changed from outside the view");
+  }
+  const effects = code(editorTab).match(/\$effect\(\(\) => \{[^}]*\n  \}\);/g) ?? [];
+  if (!effects.some((e) => /doc\.extSeq/.test(e) && /followStep\(/.test(e))) {
+    out.push("the editor does not follow its buffer when it changes from outside the view");
+  }
+  if (!/minimalChange\(/.test(fnBody(code(follow), "followBuffer"))) {
+    out.push("the view is not brought to its buffer as one change");
+  }
+  return out;
+}
+
 export function stripDrawsNoDialog(strip: string): string[] {
   const imports = code(strip).match(/import\s+\w+\s+from\s+"[^"]*(ContextMenu|ConfirmDialog|Modal)\.svelte"/g) ?? [];
   return imports.map((i) => `ProjectStrip renders a fixed element: ${i}`);
@@ -145,6 +164,9 @@ describe("editor and project guard", () => {
   it("a format is one change on the text it was made for", () => {
     expect(oneChangeFormat(read("editor/EditorTab.svelte"))).toEqual([]);
   });
+  it("the editor follows its buffer when it changes from outside the view", () => {
+    expect(followsItsBuffer(read("stores/workspaces.svelte.ts"), read("editor/EditorTab.svelte"), read("editor/editorfollow.ts"))).toEqual([]);
+  });
   it("the project strip draws no menu or dialog", () => {
     expect(stripDrawsNoDialog(read("files/ProjectStrip.svelte"))).toEqual([]);
   });
@@ -160,6 +182,12 @@ describe("editor and project guard", () => {
 });
 
 describe("editor and project guard — catches what it exists for", () => {
+  /** `src` with `from` replaced — failing loudly when `from` is not there to replace. */
+  const mutate = (src: string, from: string, to: string): string => {
+    expect(src.includes(from), `the source no longer contains: ${from}`).toBe(true);
+    return src.replace(from, to);
+  };
+
   it("each check fails on its violation", () => {
     expect(sanitizedClient("new LSPClient({ rootUri })")).not.toEqual([]);
     expect(untrustedSchemas("schema = JSON.parse(await read(ref.path));")).not.toEqual([]);
@@ -176,6 +204,18 @@ describe("editor and project guard — catches what it exists for", () => {
     expect(pinnedSources(pinned.replace("await get(1);\nwriteFileSync(join(OUT, 1));", "writeFileSync(join(OUT, 1));\nawait get(1);"))).toEqual([
       "a file is written before every source was checked",
     ]);
+  });
+
+  it("a buffer replaced behind a view that keeps the old text", () => {
+    const store = read("stores/workspaces.svelte.ts");
+    const tab = read("editor/EditorTab.svelte");
+    const follow = read("editor/editorfollow.ts");
+    expect(followsItsBuffer(mutate(store, "extSeq: (doc.extSeq ?? 0) + 1", "content"), tab, follow))
+      .toContain("replaceEditorContent does not say that the buffer changed from outside the view");
+    expect(followsItsBuffer(store, mutate(tab, "followStep(followed, doc.extSeq ?? 0, view, untrack(() => doc.content))", "followed"), follow))
+      .toContain("the editor does not follow its buffer when it changes from outside the view");
+    expect(followsItsBuffer(store, tab, mutate(follow, "const change = minimalChange(view.state.doc.toString(), text);\n  if (change) view.dispatch({ changes: change });", "")))
+      .toContain("the view is not brought to its buffer as one change");
   });
 
   it("comments do not count", () => {

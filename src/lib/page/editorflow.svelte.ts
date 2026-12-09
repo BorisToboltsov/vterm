@@ -7,6 +7,10 @@
 //
 // A write goes through `write` alone. A failed save keeps the buffer and puts the
 // way out next to Save (`saveIssue`) — it opens no dialog by itself.
+//
+// Both diffs take typing on their right side (ADR 0089). What is typed there is
+// kept here as a draft and becomes the buffer when the dialog ends, whatever
+// button ends it: "Cancel" writes nothing and leaves the edits in the editor.
 
 import {
   annotateRecording,
@@ -47,12 +51,14 @@ import {
   addEditor,
   addPipelinesView,
   addScratchEditor,
+  adoptEditorBase,
   closeEditor,
   fillEditor,
   findEditorByPath,
   gotoEditorLine,
   isDirty,
   markSaved,
+  replaceEditorContent,
   setEditorSaveIssue,
   setEditorSudo,
   setEditorSudoRoute,
@@ -101,15 +107,33 @@ export interface OpenOptions {
   view?: "schema";
 }
 
+/**
+ * An open diff dialog (ADR 0089): the file's document, the text on its left and
+ * what its right side says. `base` is what the buffer would be written over —
+ * the server's version as the file was opened, or its current one on a conflict;
+ * `text` is the buffer as the dialog opened; `draft` is what was typed on the
+ * right since (null — nothing).
+ */
+export interface DiffReview {
+  sid: string;
+  doc: EditorDoc;
+  base: string;
+  text: string;
+  draft: string | null;
+}
+
 export function createEditorFlow(deps: EditorDeps) {
   let savingId = $state<string | null>(null);
   let closeAsk = $state<{ sid: string; doc: EditorDoc } | null>(null);
   let dbCloseAsk = $state<{ sid: string; doc: EditorDoc; work: DbWork } | null>(null);
-  // Pre-save diff confirmation (settings-gated) and conflict resolution.
+  // Pre-save diff confirmation (settings-gated).
   // `closeAfter`: the save came from the close-with-changes dialog — close the
   // file once the write lands (and only then: a failed save keeps it open).
-  let diffSave = $state<{ sid: string; doc: EditorDoc; closeAfter?: boolean } | null>(null);
-  let conflict = $state<{ sid: string; doc: EditorDoc; serverText: string } | null>(null);
+  let diffSave = $state<(DiffReview & { closeAfter?: boolean }) | null>(null);
+  // Conflict resolution. `sha256` is the hash of the version on the left:
+  // "Overwrite" writes against it, so a file changed once more is asked about
+  // again instead of written over unseen.
+  let conflict = $state<(DiffReview & { sha256: string }) | null>(null);
   // Sudo prompt: reopen, check access ahead of editing, or retry a save. The
   // typed password lives here until it goes to `sudoCheck` — once.
   let sudo = $state<SudoAsk | null>(null);
@@ -125,6 +149,8 @@ export function createEditorFlow(deps: EditorDeps) {
   // The first file beside the terminal (v1.35): asked of the setting, and of the
   // room the terminal has — a zone too narrow for two opens the file over it.
   const beside = (sid: string) => settings.editor.openBeside && (deps.roomBeside?.(sid) ?? false);
+  /** An open dialog whose right side says what its left one does: nothing to write over it. */
+  const settled = (r: DiffReview | null): boolean => !!r && (r.draft ?? r.text) === r.base;
 
   // Per-session cache of the paths nginx actually loads (`nginx -T`), so files that
   // include-outside `/etc/nginx/` still get nginx highlighting + lint. Fetched lazily
@@ -401,10 +427,22 @@ export function createEditorFlow(deps: EditorDeps) {
   }
 
   /**
-   * Actually write the file. `expectedSha` null = force overwrite (conflict).
-   * Resolves `true` only when the file was written.
+   * The document of an open dialog as it is now, with what was typed there in
+   * its buffer. The store replaces a document object on every update — the one
+   * the dialog opened with is stale by the time the dialog ends.
    */
-  async function write(sid: string, doc: EditorDoc, expectedSha: string | null): Promise<boolean> {
+  function reviewed(r: DiffReview): EditorDoc | null {
+    const id = findEditorByPath(r.sid, r.doc.path)?.id;
+    if (id && r.draft !== null) replaceEditorContent(r.sid, id, r.draft);
+    return findEditorByPath(r.sid, r.doc.path) ?? null;
+  }
+
+  /**
+   * Actually write the file — always against the hash of the version the buffer
+   * was checked on (ADR 0089): nothing here writes blind. Resolves `true` only
+   * when the file was written.
+   */
+  async function write(sid: string, doc: EditorDoc, expectedSha: string): Promise<boolean> {
     if (savingId) return false;
     savingId = doc.id;
     try {
@@ -434,7 +472,7 @@ export function createEditorFlow(deps: EditorDeps) {
             doc.source === "local"
               ? await readLocalText(doc.path, maxBytes())
               : await sftpReadText(sid, doc.path, maxBytes(), doc.sudo);
-          conflict = { sid, doc, serverText: cur.content };
+          conflict = { sid, doc, base: cur.content, sha256: cur.sha256, text: doc.content, draft: null };
         } catch {
           notifyError(t("editor.conflict", { name: doc.name }), { source: "editor" });
         }
@@ -481,6 +519,18 @@ export function createEditorFlow(deps: EditorDeps) {
     },
     get conflict() {
       return conflict;
+    },
+    /** The diff before saving has nothing left to write: its right side says what the left one does. */
+    get diffSaveEmpty() {
+      return settled(diffSave);
+    },
+    /** The conflict has nothing left to overwrite: the right side says what the server does. */
+    get conflictEmpty() {
+      return settled(conflict);
+    },
+    /** A diff dialog of a file of the session is open in this window: what is typed in it lives here, not in the document. */
+    holds(sid: string): boolean {
+      return diffSave?.sid === sid || conflict?.sid === sid;
     },
     get sudo() {
       return sudo;
@@ -603,22 +653,46 @@ export function createEditorFlow(deps: EditorDeps) {
     save(sid: string, doc: EditorDoc) {
       if (doc.readOnly || savingId || doc.content === doc.baseContent) return;
       if (settings.editor.diffBeforeSave) {
-        diffSave = { sid, doc };
+        diffSave = { sid, doc, base: doc.baseContent, text: doc.content, draft: null };
         return;
       }
       void writeOrElevate(sid, doc);
     },
 
+    /** The right pane of the diff changed; it is kept until the dialog ends. */
+    setDiffDraft(text: string) {
+      if (diffSave) diffSave.draft = text === diffSave.text ? null : text;
+    },
+
+    /** The right pane of the conflict diff changed; kept the same way. */
+    setConflictDraft(text: string) {
+      if (conflict) conflict.draft = text === conflict.text ? null : text;
+    },
+
+    /**
+     * "Save" of the diff — ⌘S too: what the right pane holds is written, against
+     * the version on the left. Brought back to it, there is nothing to write:
+     * the dialog only ends (a file to close after saving is clean, and closes).
+     */
     async confirmDiffSave() {
       const s = diffSave;
       diffSave = null;
       if (!s) return;
-      const ok = await writeOrElevate(s.sid, s.doc, s.closeAfter);
-      if (ok && s.closeAfter) closeEditor(s.sid, s.doc.id);
+      const doc = reviewed(s);
+      if (!doc) return;
+      if (doc.readOnly || doc.content === doc.baseContent) {
+        if (s.closeAfter) closeEditor(s.sid, doc.id);
+        return;
+      }
+      const ok = await writeOrElevate(s.sid, doc, s.closeAfter);
+      if (ok && s.closeAfter) closeEditor(s.sid, doc.id);
     },
 
+    /** "Cancel" of the diff: the file is not written; what was typed stays in the editor. */
     cancelDiffSave() {
+      const s = diffSave;
       diffSave = null;
+      if (s) reviewed(s);
     },
 
     /** A copy on this computer, where a save cannot land (never over another file). */
@@ -685,7 +759,7 @@ export function createEditorFlow(deps: EditorDeps) {
       closeAsk = null;
       if (!c) return;
       if (settings.editor.diffBeforeSave) {
-        diffSave = { sid: c.sid, doc: c.doc, closeAfter: true };
+        diffSave = { sid: c.sid, doc: c.doc, base: c.doc.baseContent, text: c.doc.content, draft: null, closeAfter: true };
         return;
       }
       if (await writeOrElevate(c.sid, c.doc, true)) closeEditor(c.sid, c.doc.id);
@@ -702,11 +776,20 @@ export function createEditorFlow(deps: EditorDeps) {
       closeAsk = null;
     },
 
-    /** Conflict: overwrite the server's newer version with mine (skip the hash check). */
+    /**
+     * Conflict: overwrite the version on the left with what the right pane
+     * holds, against that version's hash — changed once more meanwhile, the
+     * question is asked again. Already saying what the server does, the buffer
+     * takes that version as its base and nothing is written.
+     */
     overwriteConflict() {
       const c = conflict;
       conflict = null;
-      if (c) void write(c.sid, c.doc, null);
+      if (!c) return;
+      const doc = reviewed(c);
+      if (!doc) return;
+      if (doc.content === c.base) adoptEditorBase(c.sid, doc.id, { content: c.base, sha256: c.sha256 });
+      else void write(c.sid, doc, c.sha256);
     },
 
     /** Conflict: discard my changes and reopen the file fresh from the server. */
@@ -719,8 +802,16 @@ export function createEditorFlow(deps: EditorDeps) {
       else void openFile(c.sid, c.doc.path, c.doc.name, { sudo: c.doc.sudo });
     },
 
+    /**
+     * Conflict, "Cancel": the file stays as the server has it and what was typed
+     * stays in the editor. A buffer brought to the server's text has nothing
+     * left to save over it: it takes that text as its base, and is clean.
+     */
     cancelConflict() {
+      const c = conflict;
       conflict = null;
+      const doc = c ? reviewed(c) : null;
+      if (c && doc && doc.content === c.base) adoptEditorBase(c.sid, doc.id, { content: c.base, sha256: c.sha256 });
     },
 
     /** The tab is gone: its nginx config list goes with it. */

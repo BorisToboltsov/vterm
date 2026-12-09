@@ -56,6 +56,15 @@ function harness(kind: "ssh" | "local" = "ssh", prod = false) {
 
 const doc = (path: string) => findEditorByPath(SID, path);
 
+/** A session with `/etc/app.conf` open, holding `content`. */
+async function opened(content = "a") {
+  api.sftpReadText.mockResolvedValueOnce(file(content));
+  const h = harness();
+  await h.flow.openFile(SID, "/etc/app.conf", "app.conf");
+  await settled();
+  return h;
+}
+
 const diffBefore = settings.editor.diffBeforeSave;
 beforeEach(() => {
   vi.clearAllMocks();
@@ -206,14 +215,6 @@ describe("editor flow: opening", () => {
 });
 
 describe("editor flow: saving", () => {
-  async function opened(content = "a") {
-    api.sftpReadText.mockResolvedValueOnce(file(content));
-    const h = harness();
-    await h.flow.openFile(SID, "/etc/app.conf", "app.conf");
-    await settled();
-    return h;
-  }
-
   it("writes against the hash it opened, and nothing when nothing changed", async () => {
     const { flow, cleanup } = await opened();
     flow.save(SID, doc("/etc/app.conf")!);
@@ -339,29 +340,211 @@ describe("editor flow: saving", () => {
     cleanup();
   });
 
-  it("a file changed on the server shows both versions; overwrite skips the hash, reopen drops the edits", async () => {
-    const { flow, cleanup } = await opened();
-    setEditorContent(SID, doc("/etc/app.conf")!.id, "mine");
-    api.sftpWriteText.mockRejectedValueOnce(new api.Changed("file-changed"));
-    api.sftpReadText.mockResolvedValueOnce(file("theirs"));
-    flow.save(SID, doc("/etc/app.conf")!);
-    await settled();
-    expect(flow.conflict).toMatchObject({ sid: SID, serverText: "theirs" });
-    flow.overwriteConflict();
-    await settled();
-    expect(api.sftpWriteText).toHaveBeenLastCalledWith(SID, "/etc/app.conf", "mine", "lf", null, expect.any(Object));
-    cleanup();
-  });
-
   it("the diff before saving, when switched on, writes only once confirmed", async () => {
     settings.editor.diffBeforeSave = true;
     const { flow, cleanup } = await opened();
     setEditorContent(SID, doc("/etc/app.conf")!.id, "b");
     flow.save(SID, doc("/etc/app.conf")!);
-    expect(flow.diffSave?.doc.content).toBe("b");
+    expect(flow.diffSave).toMatchObject({ sid: SID, base: "a", text: "b", draft: null });
     expect(api.sftpWriteText).not.toHaveBeenCalled();
     await flow.confirmDiffSave();
     expect(api.sftpWriteText).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+});
+
+describe("the diff before saving takes typing (ADR 0089)", () => {
+  /** `/etc/app.conf` edited to "b", with the diff before saving open on it. */
+  async function toReview() {
+    settings.editor.diffBeforeSave = true;
+    const h = await opened();
+    setEditorContent(SID, doc("/etc/app.conf")!.id, "b");
+    h.flow.save(SID, doc("/etc/app.conf")!);
+    return h;
+  }
+
+  it("what the right pane says when it is confirmed is what gets written", async () => {
+    const { flow, cleanup } = await toReview();
+    flow.setDiffDraft("b\ntyped in the diff");
+    expect(flow.diffSaveEmpty).toBe(false);
+    await flow.confirmDiffSave();
+    expect(api.sftpWriteText).toHaveBeenCalledTimes(1);
+    expect(api.sftpWriteText).toHaveBeenLastCalledWith(
+      SID, "/etc/app.conf", "b\ntyped in the diff", "lf", "sha-a", expect.objectContaining({ sudo: false }),
+    );
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "b\ntyped in the diff", baseContent: "b\ntyped in the diff", baseSha256: "sha-new" });
+    cleanup();
+  });
+
+  it("'Cancel' writes nothing — and what was typed is not lost: it is the editor's buffer now", async () => {
+    const { flow, cleanup } = await toReview();
+    flow.setDiffDraft("b\ntyped in the diff");
+    flow.cancelDiffSave();
+    expect(flow.diffSave).toBeNull();
+    expect(api.sftpWriteText).not.toHaveBeenCalled();
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "b\ntyped in the diff", baseContent: "a" });
+    // The next save offers that text.
+    flow.save(SID, doc("/etc/app.conf")!);
+    expect(flow.diffSave).toMatchObject({ base: "a", text: "b\ntyped in the diff", draft: null });
+    cleanup();
+  });
+
+  it("brought back to the server's text, there is nothing to write: 'Save' only ends the review", async () => {
+    const { flow, cleanup } = await toReview();
+    expect(flow.diffSaveEmpty).toBe(false);
+    flow.setDiffDraft("a");
+    expect(flow.diffSaveEmpty).toBe(true);
+    await flow.confirmDiffSave();
+    expect(api.sftpWriteText).not.toHaveBeenCalled();
+    expect(flow.diffSave).toBeNull();
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "a", baseContent: "a" });
+    cleanup();
+  });
+
+  it("the same from 'save and close': the file is clean, and closes", async () => {
+    settings.editor.diffBeforeSave = true;
+    api.sftpReadText.mockResolvedValue(file("a"));
+    const { flow, cleanup } = harness();
+    await flow.openFile(SID, "/etc/x.conf", "x.conf");
+    await settled();
+    setEditorContent(SID, doc("/etc/x.conf")!.id, "b");
+    flow.requestClose(SID, doc("/etc/x.conf")!);
+    void flow.saveAndClose();
+    expect(flow.diffSave).toMatchObject({ closeAfter: true, text: "b" });
+    flow.setDiffDraft("a");
+    await flow.confirmDiffSave();
+    expect(api.sftpWriteText).not.toHaveBeenCalled();
+    expect(doc("/etc/x.conf")).toBeNull();
+    cleanup();
+  });
+
+  it("a write that fails keeps what was typed, and the file open", async () => {
+    const { flow, cleanup } = await toReview();
+    flow.setDiffDraft("b\ntyped in the diff");
+    api.sftpWriteText.mockRejectedValueOnce(new Error("disk full"));
+    await flow.confirmDiffSave();
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "b\ntyped in the diff", baseContent: "a" });
+    expect(toasts.notifyError).toHaveBeenCalledWith("Error: disk full", expect.objectContaining({ source: "editor" }));
+    cleanup();
+  });
+});
+
+describe("the conflict diff takes typing (ADR 0089)", () => {
+  /** `/etc/app.conf` edited to "mine" and refused: the server has "theirs". */
+  async function conflicted() {
+    const h = await opened();
+    setEditorContent(SID, doc("/etc/app.conf")!.id, "mine");
+    api.sftpWriteText.mockRejectedValueOnce(new api.Changed("file-changed"));
+    api.sftpReadText.mockResolvedValueOnce(file("theirs"));
+    h.flow.save(SID, doc("/etc/app.conf")!);
+    await settled();
+    return h;
+  }
+
+  it("a file changed on the server shows both versions; overwrite writes against the version shown", async () => {
+    const { flow, cleanup } = await conflicted();
+    expect(flow.conflict).toMatchObject({ sid: SID, base: "theirs", sha256: "sha-theirs", text: "mine", draft: null });
+    expect(flow.conflictEmpty).toBe(false);
+    flow.overwriteConflict();
+    await settled();
+    expect(api.sftpWriteText).toHaveBeenLastCalledWith(SID, "/etc/app.conf", "mine", "lf", "sha-theirs", expect.any(Object));
+    expect(doc("/etc/app.conf")).toMatchObject({ baseContent: "mine", baseSha256: "sha-new" });
+    cleanup();
+  });
+
+  it("what the right pane says is what overwrites", async () => {
+    const { flow, cleanup } = await conflicted();
+    flow.setConflictDraft("merged");
+    expect(flow.conflictEmpty).toBe(false);
+    flow.overwriteConflict();
+    await settled();
+    expect(api.sftpWriteText).toHaveBeenLastCalledWith(SID, "/etc/app.conf", "merged", "lf", "sha-theirs", expect.any(Object));
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "merged", baseContent: "merged" });
+    cleanup();
+  });
+
+  it("changed once more before 'Overwrite': asked again, against the newer version — never written over unseen", async () => {
+    const { flow, cleanup } = await conflicted();
+    flow.setConflictDraft("merged");
+    api.sftpWriteText.mockRejectedValueOnce(new api.Changed("file-changed"));
+    api.sftpReadText.mockResolvedValueOnce(file("newest"));
+    flow.overwriteConflict();
+    await settled();
+    expect(api.sftpWriteText).toHaveBeenLastCalledWith(SID, "/etc/app.conf", "merged", "lf", "sha-theirs", expect.any(Object));
+    expect(flow.conflict).toMatchObject({ base: "newest", sha256: "sha-newest", text: "merged", draft: null });
+    // What was typed is the editor's, whatever comes next.
+    expect(doc("/etc/app.conf")?.content).toBe("merged");
+    cleanup();
+  });
+
+  it("merged to the server's text: nothing is written, and the buffer stands on that version", async () => {
+    const { flow, cleanup } = await conflicted();
+    flow.setConflictDraft("theirs");
+    expect(flow.conflictEmpty).toBe(true);
+    flow.overwriteConflict();
+    await settled();
+    // Only the save that was refused.
+    expect(api.sftpWriteText).toHaveBeenCalledTimes(1);
+    expect(flow.conflict).toBeNull();
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "theirs", baseContent: "theirs", baseSha256: "sha-theirs" });
+    // Nothing left to save: the next one has nothing to do.
+    flow.save(SID, doc("/etc/app.conf")!);
+    expect(api.sftpWriteText).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+
+  it("'Cancel' leaves the file to the server — and what was typed in the editor", async () => {
+    const { flow, cleanup } = await conflicted();
+    flow.setConflictDraft("merged");
+    flow.cancelConflict();
+    expect(flow.conflict).toBeNull();
+    expect(api.sftpWriteText).toHaveBeenCalledTimes(1);
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "merged", baseContent: "a" });
+    cleanup();
+  });
+
+  it("'Cancel' on a buffer brought to the server's text leaves it clean, not a change waiting to conflict", async () => {
+    const { flow, cleanup } = await conflicted();
+    flow.setConflictDraft("theirs");
+    flow.cancelConflict();
+    expect(flow.conflict).toBeNull();
+    expect(api.sftpWriteText).toHaveBeenCalledTimes(1);
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "theirs", baseContent: "theirs", baseSha256: "sha-theirs" });
+    cleanup();
+  });
+
+  it("'Reopen from server' drops the edits and what was typed alike", async () => {
+    const { flow, cleanup } = await conflicted();
+    flow.setConflictDraft("merged");
+    api.sftpReadText.mockResolvedValue(file("theirs"));
+    flow.reopenConflict();
+    await settled();
+    expect(api.sftpWriteText).toHaveBeenCalledTimes(1);
+    expect(doc("/etc/app.conf")).toMatchObject({ content: "theirs", baseContent: "theirs" });
+    cleanup();
+  });
+
+  it("a session whose file waits in a diff is held: the tab may not leave the window meanwhile", async () => {
+    settings.editor.diffBeforeSave = true;
+    const { flow, cleanup } = await opened();
+    expect(flow.holds(SID)).toBe(false);
+    expect(flow.holds("other")).toBe(false);
+    setEditorContent(SID, doc("/etc/app.conf")!.id, "b");
+    flow.save(SID, doc("/etc/app.conf")!);
+    expect(flow.holds(SID)).toBe(true);
+    expect(flow.holds("other")).toBe(false);
+    flow.cancelDiffSave();
+    expect(flow.holds(SID)).toBe(false);
+    // Saved without the diff ahead of it — and refused: the server moved on.
+    settings.editor.diffBeforeSave = false;
+    api.sftpWriteText.mockRejectedValueOnce(new api.Changed("file-changed"));
+    api.sftpReadText.mockResolvedValueOnce(file("z"));
+    flow.save(SID, doc("/etc/app.conf")!);
+    await settled();
+    expect(flow.conflict).not.toBeNull();
+    expect(flow.holds(SID)).toBe(true);
+    flow.cancelConflict();
+    expect(flow.holds(SID)).toBe(false);
     cleanup();
   });
 });

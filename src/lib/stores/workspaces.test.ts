@@ -13,6 +13,8 @@ import {
   fillEditor,
   failEditor,
   setEditorContent,
+  replaceEditorContent,
+  adoptEditorBase,
   setEditorSudo,
   setEditorSudoRoute,
   gotoEditorLine,
@@ -200,6 +202,35 @@ describe("store mutators", () => {
     const d = getWorkspace("s1").editors[0];
     expect(isDirty(d)).toBe(false);
     expect(d.baseSha256).toBe("sha-v2");
+  });
+
+  it("replaceEditorContent changes the buffer from outside the view and says so — a view's own edit does not (ADR 0089)", () => {
+    const id = addEditor("s1", "/a", "a", LANG);
+    fillEditor("s1", id, file("v1"));
+    expect(getWorkspace("s1").editors[0].extSeq).toBeUndefined();
+    setEditorContent("s1", id, "typed");
+    expect(getWorkspace("s1").editors[0].extSeq).toBeUndefined();
+    replaceEditorContent("s1", id, "from the diff");
+    replaceEditorContent("s1", id, "from the diff, again");
+    const d = getWorkspace("s1").editors[0];
+    expect(d).toMatchObject({ content: "from the diff, again", extSeq: 2, baseContent: "v1" });
+    expect(isDirty(d)).toBe(true);
+    // No such document — nothing changes, and no workspace is made for the asking.
+    replaceEditorContent("s1", "nope", "x");
+    replaceEditorContent("s2", id, "x");
+    expect(workspacesState.map.s2).toBeUndefined();
+    expect(getWorkspace("s1").editors[0]).toMatchObject({ content: "from the diff, again", extSeq: 2 });
+  });
+
+  it("adoptEditorBase makes the server's version the buffer's base — clean, checked against its hash", () => {
+    const id = addEditor("s1", "/a", "a", LANG);
+    fillEditor("s1", id, file("v1"));
+    setEditorContent("s1", id, "merged");
+    setEditorSaveIssue("s1", id, "other");
+    adoptEditorBase("s1", id, file("theirs"));
+    const d = getWorkspace("s1").editors[0];
+    expect(d).toMatchObject({ content: "theirs", baseContent: "theirs", baseSha256: "sha-theirs", saveIssue: "none" });
+    expect(isDirty(d)).toBe(false);
   });
 
   it("setEditorSudo marks the doc elevated — the password is the session's, in the backend", () => {
