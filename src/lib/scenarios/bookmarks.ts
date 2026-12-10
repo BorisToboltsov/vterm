@@ -53,6 +53,88 @@ export function sanitizeBookmarks(v: unknown): ProjectBookmark[] {
 
 export const sanitizeScenarioTab = (v: unknown): ScenarioTab => (v === "runs" ? "runs" : "library");
 
+// ── The folders of the list (ADR 0091) ────────────────────────────────────────
+
+/** A folder the user made in the Scenarios list: membership only — files stay where they are. */
+export interface LibraryFolder {
+  id: string;
+  name: string;
+  /** The folder it is in; null — the root of the list. */
+  parent: string | null;
+}
+
+/** The most folders of the list, and the most things filed into them. */
+export const MAX_LIB_FOLDERS = 100;
+export const MAX_LIB_MEMBERS = 2000;
+/** A parent chain shorter than this many levels, the folder itself counted. */
+const MAX_LIB_DEPTH = 8;
+
+const FOLDER_ID = /^[\w-]{1,64}$/;
+
+/** A folder name as stored: trimmed, without control characters, not empty, not long. */
+function folderNameOf(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const name = v.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
+  return name || null;
+}
+
+/**
+ * The folders of the list as stored: an id each once, a name that reads, a
+ * parent that is in the list. A parent that is gone, loops, or runs deeper than
+ * `MAX_LIB_DEPTH` lifts the folder to the root — nothing of the list disappears
+ * because its folder could not be placed.
+ */
+export function sanitizeFolders(v: unknown): LibraryFolder[] {
+  if (!Array.isArray(v)) return [];
+  const out: LibraryFolder[] = [];
+  const seen = new Set<string>();
+  for (const x of v) {
+    if (!x || typeof x !== "object") continue;
+    const o = x as Record<string, unknown>;
+    const id = typeof o.id === "string" ? o.id : "";
+    const name = folderNameOf(o.name);
+    if (!FOLDER_ID.test(id) || !name || seen.has(id)) continue;
+    out.push({ id, name, parent: typeof o.parent === "string" && o.parent ? o.parent : null });
+    seen.add(id);
+    if (out.length >= MAX_LIB_FOLDERS) break;
+  }
+  const at = new Map(out.map((f) => [f.id, f]));
+  // Walk the chain as it came, before any lifting below changes it.
+  const was = new Map(out.map((f) => [f.id, f.parent]));
+  // A parent that is gone, or a chain that loops or runs deeper than the list
+  // holds, ends at the root — the folder stays, its place does not.
+  for (const f of out) {
+    const seenIds = new Set([f.id]);
+    let p = f.parent;
+    let depth = 0;
+    while (p !== null) {
+      // Taking `p` in would make the chain `depth + 2` levels deep.
+      if (!at.has(p) || seenIds.has(p) || depth + 2 >= MAX_LIB_DEPTH) {
+        f.parent = null;
+        break;
+      }
+      seenIds.add(p);
+      depth++;
+      p = was.get(p) ?? null;
+    }
+  }
+  return out;
+}
+
+/** What is filed where, as stored: a key each, the id of a folder that is there. */
+export function sanitizeMembers(v: unknown, folders: readonly LibraryFolder[]): Record<string, string> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const ids = new Set(folders.map((f) => f.id));
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(v as Record<string, unknown>).slice(0, MAX_LIB_MEMBERS)) {
+    if (!key || key.length > 1024) continue;
+    if (typeof value !== "string" || !ids.has(value)) continue;
+    out[key] = value;
+    if (Object.keys(out).length >= MAX_LIB_MEMBERS) break;
+  }
+  return out;
+}
+
 /** Whether the project is pinned. */
 export const isPinned = (list: readonly ProjectBookmark[], b: ProjectBookmark): boolean => list.some((y) => sameBookmark(y, b));
 

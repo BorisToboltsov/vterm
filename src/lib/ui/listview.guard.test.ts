@@ -44,6 +44,7 @@ const FILTER_ROWS: Record<string, "ListHeader" | "FilterField"> = {
   "src/lib/ci/CiPipelines.svelte": "ListHeader",
   "src/lib/git/GitBranches.svelte": "FilterField",
   "src/lib/git/GitLogFilter.svelte": "FilterField",
+  "src/lib/scenarios/ScenariosPanel.svelte": "FilterField",
   "src/lib/servers/ServerTree.svelte": "FilterField",
   "src/lib/settings/SettingsPanel.svelte": "FilterField",
   "src/lib/utilities/UtilitiesPanel.svelte": "FilterField",

@@ -249,13 +249,16 @@ export const ICONS = {
   wrench:
     '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
   // Scenarios (ADR 0071): a checklist — the panel; a script page — a recipe;
-  // a gear with a play mark — an Ansible project; a cube — a Terraform one.
+  // a gear with a play mark — an Ansible project; a cube — a Terraform one;
+  // a package — a project in the list of the Scenarios panel.
   listCheck: '<path d="M3.5 5.5l1.5 1.5 2.5-2.5M3.5 11.5l1.5 1.5 2.5-2.5M3.5 17.5l1.5 1.5 2.5-2.5"/><path d="M11 6h9M11 12h9M11 18h9"/>',
   script:
     '<path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M5 3h9l5 5v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M8 12l2 2-2 2M12 16h4"/>',
   gearPlay:
     '<path d="M12 3l1.4 2.3 2.6-.6.6 2.6L19 8.7l-1.3 2.3L19 13.3l-2.4 1.4-.6 2.6-2.6-.6L12 19l-1.4-2.3-2.6.6-.6-2.6L5 13.3 6.3 11 5 8.7l2.4-1.4.6-2.6 2.6.6z"/><path d="M10.5 9.2v3.6l3-1.8z"/>',
   cube: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/>',
+  package:
+    '<path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/><path d="m7.5 4.27 9 5.15"/>',
   // The file panel's view of a project, «as in an IDE» (ADR 0077): what a
   // folder is for and what language a file is in, in the same line style.
   folderCode: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M10 11l-2 2 2 2M14 11l2 2-2 2"/>',

@@ -672,6 +672,31 @@
   }
 
   /**
+   * A server's session that is already open — the same search as
+   * `sessionForServer`, but nothing is opened: a project's playbooks are read
+   * only through a session that is there (ADR 0091). No session — null.
+   */
+  function openSessionOf(serverId: string): string | null {
+    return (
+      tabsState.list.find((x) => x.kind === "ssh" && !x.attach && x.serverId === serverId && dockConnection(x.status) === "connected")?.sessionId ?? null
+    );
+  }
+
+  /**
+   * A playbook of a project of the Scenarios list (ADR 0091): the project's
+   * place connected, its view with this playbook's run dialog open — the run
+   * goes the project's way, typed and watched by `ProjectView`.
+   */
+  async function runProjectPlaybook(b: ProjectBookmark, file: string) {
+    const sid = await readyTabForPlace(b.serverId);
+    const tab = sid ? findTab(sid) : null;
+    if (!sid || !tab) return;
+    const zone = panes(getWorkspace(sid).layout).find((z) => z.tabs.includes(TERMINAL_VIEW));
+    const beside = !!zone && canSplitZone(sid, zone.id, "right");
+    addProjectView(sid, tab.kind === "local" ? "local" : "sftp", "ansible", b.root, file, { action: "run", playbook: file }, beside, true);
+  }
+
+  /**
    * A tab's session once it is connected — an SSH login or a local shell
    * registered: a project's overview reads through it at once. Not in time, or
    * gone — said.
@@ -3206,9 +3231,11 @@
       {servers}
       connected={connectedServers}
       ensureSession={sessionForServer}
+      openSessionOf={openSessionOf}
       onOpenProject={(b) => void openBookmark(b)}
       onEditRecipe={(path) => void editRecipe(path)}
       onRunPlaybook={(path, node, action) => void openLibraryPlaybook(path, node, action)}
+      onRunProjectPlaybook={(b, file) => void runProjectPlaybook(b, file)}
       onAsk={aiOn ? askAiAboutScenario : undefined}
       onNewProject={askNewProject}
     />
@@ -4207,7 +4234,6 @@
                             local={ed.source === "local"}
                             doc={ed}
                             {servers}
-                            connected={connectedServers}
                             shell={tab.kind === "local" ? (localShellKind[tab.sessionId] ?? "posix") : "posix"}
                             serverId={tab.kind === "ssh" ? tab.serverId : null}
                             prod={isProdServer(projServer)}
@@ -4558,7 +4584,6 @@
     parent={np.parent}
     where={np.where}
     {servers}
-    connected={connectedServers}
     onclose={() => (newProject = null)}
     oncreate={(root) => {
       newProject = null;

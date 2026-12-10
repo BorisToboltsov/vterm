@@ -1,10 +1,13 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// The Scenarios panel (ADR 0071, 0072): one library — «Mine» with the shipped
-// recipes and playbooks written into it, the folders the user added, the
-// projects pinned or found — a recipe picked, checked and run on servers of the
-// catalog, prod asked about; a playbook sent to where it runs; the runs tab.
+// The Scenarios panel (ADR 0071, 0072, 0091): one list — the folders the user
+// made, the projects pinned or found (an Ansible one opening into its
+// playbooks), «Mine» with the shipped recipes and playbooks written into it,
+// the folders the user added — a recipe picked, checked and run on servers of
+// the catalog, prod asked about; a playbook sent to where it runs; a
+// project's playbook run the project's way; the runs view; moving things into
+// the folders of the list, which changes only the settings.
 
 const env = vi.hoisted(() => ({
   runs: [] as { sid: string; mode: string }[],
@@ -21,7 +24,7 @@ vi.mock("../api", async (importOriginal) => ({
     dir: "/data/scripts",
     files: [
       ...env.mine.map((f) => ({ path: `/data/scripts/${f.name}`, dir: "/data/scripts", name: f.name, text: f.text, modified: 0 })),
-      { path: "/repo/plain.sh", dir: "/repo", name: "plain.sh", text: "echo hi\n", modified: 0 },
+      ...(sources.includes("/repo") ? [{ path: "/repo/plain.sh", dir: "/repo", name: "plain.sh", text: "echo hi\n", modified: 0 }] : []),
     ],
     folders: sources.includes("/repo")
       ? [
@@ -89,24 +92,56 @@ const server = (id: string, prod = false): ServerProfile => ({
 
 const servers = [server("web-1"), server("db-1", true)];
 
+/** A narrow panel hides the list behind the card: this leaves the card. */
+async function backToList() {
+  await fireEvent.click(within(await screen.findByTestId("recipe-form")).getByRole("button", { name: "Back to the list" }));
+}
+
+/** jsdom has no `elementFromPoint`; the drag's drop target comes from it. */
+const pointAt = (el: HTMLElement) => {
+  const was = Object.getOwnPropertyDescriptor(Document.prototype, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { value: () => el, configurable: true });
+  return {
+    restore: () => {
+      if (was) Object.defineProperty(Document.prototype, "elementFromPoint", was);
+      delete (document as Partial<Document>).elementFromPoint;
+    },
+  };
+};
+
 function show(props: Record<string, unknown> = {}) {
   const ensure = vi.fn(async (id: string) => `s-${id}`);
   const onEditRecipe = vi.fn();
   const onOpenProject = vi.fn();
   const onRunPlaybook = vi.fn();
+  const onRunProjectPlaybook = vi.fn();
   const onAsk = vi.fn();
   render(ScenariosPanel, {
-    props: { visible: true, servers, connected: new Set(["web-1"]), ensureSession: ensure, onEditRecipe, onOpenProject, onRunPlaybook, onAsk, ...props },
+    props: {
+      visible: true,
+      servers,
+      connected: new Set(["web-1"]),
+      ensureSession: ensure,
+      onEditRecipe,
+      onOpenProject,
+      onRunPlaybook,
+      onRunProjectPlaybook,
+      onAsk,
+      ...props,
+    },
   });
-  return { ensure, onEditRecipe, onOpenProject, onRunPlaybook, onAsk };
+  return { ensure, onEditRecipe, onOpenProject, onRunPlaybook, onRunProjectPlaybook, onAsk };
 }
+
+// The shared store outlives a panel: unmount it, or the next test reads two.
+afterEach(cleanup);
 
 beforeEach(() => {
   env.runs.length = 0;
   env.saved.length = 0;
   env.deleted.length = 0;
   env.folder = null;
-  env.listing = [];
+  env.listing = [{ name: "site.yml", isDir: false }, { name: "deploy.yml", isDir: false }];
   env.mine = [
     { name: "mine.sh", text: "# vterm:\n#   name: Greet\n#   check: true\n#   params:\n#     WHO: { label: Who, required: true }\n" },
     shipped("install-docker.sh"),
@@ -114,73 +149,101 @@ beforeEach(() => {
   ];
   // Written before: the shipped files the folder does not hold were deleted by the user.
   settings.scenarioSeeded = Object.fromEntries(SHIPPED_FILES.map((f) => [f, { hash: textHash(shippedIn(f, en)), lang: "en" }]));
-  settings.scenarioTab = "library";
   settings.playbookNode = null;
+  settings.scenarioFolders = [{ id: "ops", name: "Ops", parent: null }];
+  settings.scenarioMembers = { "item:/data/scripts/mine.sh": "ops" };
   clearRecipeRuns();
   settings.scenarioSources = ["/repo"];
-  settings.scenarioProjects = [{ kind: "ansible", root: "/srv/infra/ansible", serverId: "web-1" }];
+  settings.scenarioProjects = [
+    { kind: "ansible", root: "/srv/infra/ansible", serverId: "web-1" },
+    { kind: "ansible", root: "/home/proj", serverId: null },
+  ];
 });
 
 describe("Scenarios panel", () => {
-  it("lists projects pinned and found, «Mine» with recipes and playbooks, a source folder; no «Built-in»; names what it could not read", async () => {
+  it("one list: the user's folder, projects — an Ansible one with its playbooks — recipes and playbooks; no «Built-in»; names what it could not read", async () => {
     show();
     await screen.findByText("Greet");
-    expect(screen.getAllByText("Install Docker")).toHaveLength(2);
-    expect(screen.getByText("install-docker.yml")).toBeInTheDocument();
-    expect(screen.getAllByTestId("playbook-row")).toHaveLength(1);
-    expect(screen.getByText("plain.sh")).toBeInTheDocument();
-    expect(screen.getByText("ansible")).toBeInTheDocument();
-    expect(screen.getByText("tf")).toBeInTheDocument();
-    expect(screen.getByText("found in repo")).toBeInTheDocument();
-    expect(screen.queryByText("Built-in")).toBeNull();
-    expect(screen.getByText("Not read: /gone")).toBeInTheDocument();
+    // Greet is filed into the folder «Ops»; the folder counts it.
+    expect(screen.getByTestId("folder-row").textContent).toContain("Ops");
+    expect(screen.getByTestId("folder-row").textContent).toContain("1");
+    // Projects: the pinned ones first (alphabetical), then the found one.
+    const projects = screen.getAllByTestId("project-row").map((r) => r.textContent);
+    expect(projects).toHaveLength(3);
+    expect(projects[0]).toContain("ansible");
+    expect(projects[1]).toContain("proj");
+    expect(projects[2]).toContain("Terraform");
+    // A project on a server with no session says so instead of its playbooks.
+    expect(screen.getByTestId("project-unreachable").textContent).toContain("Connect to the server");
+    // The local project's playbooks are read and stand under it.
+    expect(screen.getAllByTestId("project-playbook-row").map((r) => r.textContent?.trim())).toEqual(["deploy.yml", "site.yml"]);
+    expect(screen.getAllByTestId("recipe-row").length).toBeGreaterThanOrEqual(3);
+    expect(screen.getByTestId("playbook-row")).toBeInTheDocument();
     expect(screen.getByText("no header")).toBeInTheDocument();
+    expect(screen.getByText("Not read: /gone")).toBeInTheDocument();
+    expect(screen.queryByText("Built-in")).toBeNull();
     expect(env.saved).toEqual([]);
-    // The filter narrows every group.
-    await fireEvent.input(screen.getByTestId("scenarios-filter"), { target: { value: "docker" } });
-    expect(screen.queryByText("Greet")).toBeNull();
-    expect(screen.getAllByText("Install Docker")).toHaveLength(2);
   });
 
-  it("with no project anywhere, the group stays and says how to get one", async () => {
-    settings.scenarioProjects = [];
+  it("with nothing anywhere, the list says what «+» is for", async () => {
     settings.scenarioSources = [];
+    settings.scenarioProjects = [];
+    settings.scenarioFolders = [];
+    settings.scenarioMembers = {};
+    env.mine = [];
+    env.listing = [];
     show();
-    expect(await screen.findByTestId("projects-empty")).toHaveTextContent("Pin a project folder");
+    expect(await screen.findByTestId("scenarios-empty")).toHaveTextContent("Nothing here yet");
   });
 
-  it("checks a recipe of «Mine» on the servers picked, then runs it; prod is asked about first", async () => {
+  it("the filter flattens the list to what matches", async () => {
+    show();
+    await screen.findByText("Greet");
+    await fireEvent.input(screen.getByTestId("scenarios-filter"), { target: { value: "docker" } });
+    expect(screen.queryByTestId("folder-row")).toBeNull();
+    expect(screen.queryByText("Greet")).toBeNull();
+    expect(screen.getAllByTestId("recipe-row").filter((r) => r.textContent?.includes("Install Docker"))).toHaveLength(1);
+    expect(screen.getByTestId("playbook-row")).toBeInTheDocument();
+    expect(screen.getByTestId("scenarios-filter-count")).toHaveTextContent("2");
+  });
+
+  it("a recipe is checked and run from one bar under the title; prod is asked about first", async () => {
     show();
     await screen.findByText("Greet");
     await fireEvent.click(screen.getAllByTestId("recipe-row").find((r) => r.textContent?.includes("Install Docker"))!);
-    const detail = await screen.findByTestId("recipe-detail");
-    // Nothing picked: said, not run.
-    await fireEvent.click(within(detail).getByTestId("recipe-check"));
-    expect(within(detail).getByRole("alert")).toHaveTextContent("Pick at least one server");
+    const detail = await screen.findByTestId("recipe-form");
+    const bar = within(detail).getByTestId("run-bar");
+    // One button names the mode; with nothing picked it is off.
+    const run = within(bar).getByTestId("recipe-run");
+    expect(run).toBeDisabled();
+    expect(run.textContent).toContain("Check on 0");
     const rows = within(detail).getAllByTestId("target-row");
     await fireEvent.click(within(rows[0]).getByRole("checkbox"));
     await fireEvent.click(within(rows[1]).getByRole("checkbox"));
-    expect(within(detail).getByText(/Prod among the servers: db-1/)).toBeInTheDocument();
-    await fireEvent.click(within(detail).getByTestId("recipe-check"));
+    // «Check» runs without a question, and no prod warning stands under it.
+    await fireEvent.click(within(bar).getByTestId("recipe-run"));
     await waitFor(() => expect(env.runs).toHaveLength(2));
     expect(env.runs.every((r) => r.mode === "check")).toBe(true);
-    await waitFor(() => expect(within(detail).getAllByText(/would change/).length).toBeGreaterThan(0));
-    // A run on prod asks first.
-    await fireEvent.click(within(detail).getByTestId("recipe-run"));
+    expect(within(detail).queryByTestId("prod-picked")).toBeNull();
+    // «Run» warns about prod under the bar and asks first.
+    await fireEvent.click(within(bar).getByRole("radio", { name: "Run" }));
+    expect(within(bar).getByTestId("recipe-run").textContent).toContain("Run on 2");
+    expect(within(detail).getByTestId("prod-picked")).toBeInTheDocument();
+    await fireEvent.click(within(bar).getByTestId("recipe-run"));
     expect(await screen.findByText("Run «Install Docker» on prod?")).toBeInTheDocument();
-    await fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    await fireEvent.click(screen.getAllByRole("button", { name: "Run" }).at(-1)!);
     await waitFor(() => expect(env.runs.filter((r) => r.mode === "apply")).toHaveLength(2));
   });
 
   it("asks for a required value before a run — a sudo password it does not demand", async () => {
     show();
     await fireEvent.click(await screen.findByText("Greet"));
-    const detail = await screen.findByTestId("recipe-detail");
+    const detail = await screen.findByTestId("recipe-form");
     await fireEvent.click(within(within(detail).getAllByTestId("target-row")[0]).getByRole("checkbox"));
     await fireEvent.click(within(detail).getByTestId("recipe-run"));
     expect(within(detail).getByRole("alert")).toHaveTextContent("«Who» is needed");
     await fireEvent.input(within(detail).getByLabelText(/Who/), { target: { value: "me" } });
-    await fireEvent.click(within(detail).getByLabelText("sudo with a password"));
+    await fireEvent.change(within(detail).getByTestId("run-as"), { target: { value: "sudoPassword" } });
     // Empty: each server's saved sudo password, or its login's (ADR 0073).
     expect(within(detail).getByPlaceholderText(/Leave empty/)).toBeInTheDocument();
     await fireEvent.click(within(detail).getByTestId("recipe-run"));
@@ -191,17 +254,18 @@ describe("Scenarios panel", () => {
     const { onEditRecipe } = show();
     await screen.findByText("Greet");
     await fireEvent.click(screen.getAllByTestId("recipe-row").find((r) => r.textContent?.includes("Install Docker"))!);
-    expect(screen.queryByRole("button", { name: "Copy into «Mine»" })).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: "Open in the editor" }));
+    const detail = await screen.findByTestId("recipe-form");
+    expect(within(detail).queryByRole("button", { name: "Copy into «Mine»" })).toBeNull();
+    await fireEvent.click(within(detail).getByRole("button", { name: "Open in the editor" }));
     expect(onEditRecipe).toHaveBeenCalledWith("/data/scripts/install-docker.sh");
-    await fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await fireEvent.click(within(detail).getByRole("button", { name: "Delete" }));
     expect(await screen.findByText("Delete install-docker.sh?")).toBeInTheDocument();
     await fireEvent.click(screen.getAllByRole("button", { name: "Delete" }).at(-1)!);
     await waitFor(() => expect(env.deleted).toEqual(["/data/scripts/install-docker.sh"]));
-    // A folder's recipe: edited where it is, copied into «Mine», never deleted.
-    await fireEvent.click(await screen.findByText("plain.sh"));
-    expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: "Copy into «Mine»" }));
+    // A folder's recipe: copied into «Mine» from its menu, never deleted.
+    const plain = (await screen.findAllByTestId("recipe-row")).find((r) => r.textContent?.includes("plain.sh"))!;
+    await fireEvent.contextMenu(plain);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Copy into «Mine»" }));
     await waitFor(() => expect(env.saved).toEqual(["plain.sh"]));
   });
 
@@ -209,31 +273,142 @@ describe("Scenarios panel", () => {
     const { onRunPlaybook, onEditRecipe } = show();
     await screen.findByText("Greet");
     await fireEvent.click(screen.getByTestId("playbook-row"));
-    const detail = await screen.findByTestId("playbook-detail");
+    const detail = await screen.findByTestId("recipe-form");
     expect(within(detail).getByText("Plays")).toBeInTheDocument();
     expect(within(detail).getByText("as root (become)")).toBeInTheDocument();
-    await fireEvent.click(within(detail).getByTestId("playbook-check"));
-    expect(onRunPlaybook).toHaveBeenCalledWith("/data/scripts/install-docker.yml", null, "check");
+    await fireEvent.click(within(detail).getByTestId("playbook-run"));
+    expect(onRunPlaybook).toHaveBeenCalledWith("/data/scripts/install-docker.yml", null, "run");
+    await fireEvent.click(within(detail).getByRole("radio", { name: "Check" }));
+    await fireEvent.click(within(detail).getByTestId("playbook-run"));
+    expect(onRunPlaybook).toHaveBeenLastCalledWith("/data/scripts/install-docker.yml", null, "check");
     await fireEvent.change(within(detail).getByTestId("playbook-node"), { target: { value: "web-1" } });
     expect(settings.playbookNode).toBe("web-1");
     expect(within(detail).getByText(/copied into a temporary folder/)).toBeInTheDocument();
-    await fireEvent.click(within(detail).getByTestId("playbook-run"));
-    expect(onRunPlaybook).toHaveBeenLastCalledWith("/data/scripts/install-docker.yml", "web-1", "run");
     await fireEvent.click(within(detail).getByRole("button", { name: "Open in the editor" }));
     expect(onEditRecipe).toHaveBeenCalledWith("/data/scripts/install-docker.yml");
   });
 
-  it("opens a pinned project and unpins it; pins a found one", async () => {
-    const { onOpenProject } = show();
-    await fireEvent.click(await screen.findByText("ansible"));
-    const card = screen.getByTestId("project-card");
+  it("a project's playbook runs the project's way; the project opens; a found one stays when unpinned, a pinned one goes", async () => {
+    const { onRunProjectPlaybook, onOpenProject } = show();
+    await screen.findByText("proj");
+    await fireEvent.click(screen.getByText("proj"));
+    const card = await screen.findByTestId("project-card");
+    expect(within(card).getByText("Playbooks of the project")).toBeInTheDocument();
+    await fireEvent.click(within(within(card).getAllByTestId("project-playbook")[1]).getByRole("button", { name: "Run site.yml" }));
+    expect(onRunProjectPlaybook).toHaveBeenCalledWith({ kind: "ansible", root: "/home/proj", serverId: null }, "site.yml");
+    expect(env.runs).toEqual([]);
     await fireEvent.click(within(card).getByRole("button", { name: "Open the project" }));
-    expect(onOpenProject).toHaveBeenCalledWith({ kind: "ansible", root: "/srv/infra/ansible", serverId: "web-1" });
-    await fireEvent.click(within(card).getByRole("button", { name: "Unpin" }));
-    expect(settings.scenarioProjects).toEqual([]);
+    expect(onOpenProject).toHaveBeenCalledWith({ kind: "ansible", root: "/home/proj", serverId: null });
+    // The found Terraform project can be pinned — and unpinned again without leaving the list.
+    await backToList();
     await fireEvent.click(screen.getByText("tf"));
-    await fireEvent.click(within(screen.getByTestId("project-card")).getByRole("button", { name: "Pin to the Scenarios panel" }));
-    expect(settings.scenarioProjects).toEqual([{ kind: "terraform", root: "/repo/tf", serverId: null }]);
+    const tf = await screen.findByTestId("project-card");
+    await fireEvent.click(within(tf).getByRole("button", { name: "Pin to the Scenarios panel" }));
+    await backToList();
+    expect(settings.scenarioProjects).toEqual([
+      { kind: "ansible", root: "/srv/infra/ansible", serverId: "web-1" },
+      { kind: "ansible", root: "/home/proj", serverId: null },
+      { kind: "terraform", root: "/repo/tf", serverId: null },
+    ]);
+    expect(screen.getByText("tf")).toBeInTheDocument();
+    await fireEvent.click(screen.getByText("tf"));
+    const tfAgain = await screen.findByTestId("project-card");
+    await fireEvent.click(within(tfAgain).getByRole("button", { name: "Unpin" }));
+    // It was pinned, so its card closes — and the found project stays in the list.
+    expect(settings.scenarioProjects).toEqual([
+      { kind: "ansible", root: "/srv/infra/ansible", serverId: "web-1" },
+      { kind: "ansible", root: "/home/proj", serverId: null },
+    ]);
+    expect(screen.getByText("tf")).toBeInTheDocument();
+    // The pinned local one goes when unpinned: nothing found keeps it.
+    await fireEvent.click(screen.getByText("proj"));
+    const local = await screen.findByTestId("project-card");
+    await fireEvent.click(within(local).getByRole("button", { name: "Unpin" }));
+    // Unpinning the project that was open closes its card: the row is gone too.
+    await waitFor(() => expect(screen.queryByText("proj")).toBeNull());
+    expect(screen.getByTestId("scenarios-list")).toBeInTheDocument();
+  });
+
+  it("a project on a server without a session offers to connect, once", async () => {
+    const { ensure } = show();
+    await screen.findByText("ansible");
+    await fireEvent.click(screen.getByText("ansible"));
+    const card = await screen.findByTestId("project-card");
+    expect(within(card).getByText("Connect to the server to see its playbooks")).toBeInTheDocument();
+    await fireEvent.click(within(card).getByTestId("project-connect"));
+    await waitFor(() => expect(ensure).toHaveBeenCalledTimes(1));
+    expect(ensure).toHaveBeenCalledWith("web-1");
+  });
+
+  it("the menu files a recipe into a folder — no file command is called; the folder's removal lifts what it held", async () => {
+    show();
+    await screen.findByText("Greet");
+    const plain = screen.getAllByTestId("recipe-row").find((r) => r.textContent?.includes("plain.sh"))!;
+    await fireEvent.contextMenu(plain);
+    const move = await screen.findByRole("menuitem", { name: "Move to folder" });
+    await fireEvent.click(move);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Ops" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "This folder" }));
+    expect(settings.scenarioMembers["item:/repo/plain.sh"]).toBe("ops");
+    expect(env.saved).toEqual([]);
+    expect(env.deleted).toEqual([]);
+    // Removing the folder lifts its contents a level up; nothing is deleted.
+    await fireEvent.contextMenu(screen.getByTestId("folder-row"));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Remove folder" }));
+    expect(await screen.findByText("Remove the folder «Ops» from the list?")).toBeInTheDocument();
+    await fireEvent.click(screen.getAllByRole("button", { name: "Remove folder" }).at(-1)!);
+    await waitFor(() => expect(settings.scenarioFolders).toEqual([]));
+    expect(settings.scenarioMembers).toEqual({});
+    expect(await screen.findByText("Greet")).toBeInTheDocument();
+    expect(env.deleted).toEqual([]);
+  });
+
+  it("the pointer files a recipe, a project and a folder into a folder; a folder takes neither itself nor its descendant", async () => {
+    (HTMLElement.prototype as unknown as { setPointerCapture: unknown }).setPointerCapture = vi.fn();
+    (HTMLElement.prototype as unknown as { releasePointerCapture: unknown }).releasePointerCapture = vi.fn();
+    settings.scenarioFolders = [
+      { id: "ops", name: "Ops", parent: null },
+      { id: "week", name: "Weekly", parent: "ops" },
+      { id: "tmp", name: "Temp", parent: null },
+    ];
+    show();
+    const [ops, week, tmp] = await screen.findAllByTestId("folder-row");
+    const drag = async (from: HTMLElement, to: HTMLElement) => {
+      const at = pointAt(to);
+      await fireEvent.pointerDown(from, { clientX: 10, clientY: 10, button: 0 });
+      await fireEvent.pointerMove(from, { clientX: 40, clientY: 40 });
+      await fireEvent.pointerUp(from, { clientX: 40, clientY: 40 });
+      at.restore();
+    };
+    // A recipe of the root lands in «Ops» — a file row is a button, and it drags too.
+    const plain = (await screen.findAllByTestId("recipe-row")).find((r) => r.textContent?.includes("plain.sh"))!;
+    await drag(plain, ops);
+    expect(settings.scenarioMembers["item:/repo/plain.sh"]).toBe("ops");
+    // A project lands in the folder nested inside another.
+    await drag(screen.getAllByTestId("project-row")[1], week);
+    expect(settings.scenarioMembers["project:local:/home/proj"]).toBe("week");
+    // A folder takes neither itself…
+    await drag(ops, ops);
+    // …nor its own descendant.
+    await drag(ops, week);
+    expect(settings.scenarioFolders.find((f) => f.id === "ops")?.parent).toBeNull();
+    // Another folder it takes.
+    await drag(tmp, ops);
+    expect(settings.scenarioFolders.find((f) => f.id === "tmp")?.parent).toBe("ops");
+    expect(env.saved).toEqual([]);
+    expect(env.deleted).toEqual([]);
+  });
+
+  it("the keyboard walks the list and picks with Enter", async () => {
+    show();
+    await screen.findByText("Greet");
+    const list = screen.getByTestId("scenarios-list");
+    list.focus();
+    await fireEvent.keyDown(list, { key: "ArrowDown" });
+    await fireEvent.keyDown(list, { key: "ArrowDown" });
+    await fireEvent.keyDown(list, { key: "Enter" });
+    const detail = await screen.findByTestId("recipe-form");
+    expect(within(detail).getByTestId("run-bar")).toBeInTheDocument();
   });
 
   it("adds a project folder of this computer — only one that is a project", async () => {
@@ -244,13 +419,40 @@ describe("Scenarios panel", () => {
     env.listing = [{ name: "todo.txt", isDir: false }];
     await fireEvent.click(screen.getByTestId("scenarios-add"));
     await fireEvent.click(await screen.findByRole("menuitem", { name: "Add a project folder…" }));
-    await waitFor(() => expect(env.listing).toHaveLength(1));
+    await waitFor(() => expect(env.saved).toEqual([]));
     expect(settings.scenarioProjects).toEqual([]);
     env.folder = "/home/me/infra";
     env.listing = [{ name: "ansible.cfg", isDir: false }];
     await fireEvent.click(screen.getByTestId("scenarios-add"));
     await fireEvent.click(await screen.findByRole("menuitem", { name: "Add a project folder…" }));
     await waitFor(() => expect(settings.scenarioProjects).toEqual([{ kind: "ansible", root: "/home/me/infra", serverId: null }]));
+  });
+
+  it("makes a new folder, a new recipe and a new playbook from a name and opens them", async () => {
+    const { onEditRecipe } = show();
+    await screen.findByText("Greet");
+    await fireEvent.click(screen.getByTestId("scenarios-add"));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "New folder…" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a name");
+    await fireEvent.input(screen.getByLabelText("Name"), { target: { value: "Staging" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(settings.scenarioFolders).toHaveLength(2));
+    await fireEvent.click(screen.getByTestId("scenarios-add"));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "New recipe…" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a name");
+    await fireEvent.input(screen.getByLabelText("Name"), { target: { value: "Restart nginx" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(onEditRecipe).toHaveBeenCalledWith("/data/scripts/restart-nginx.sh"));
+    await fireEvent.click(within(await screen.findByTestId("recipe-form")).getByRole("button", { name: "Back to the list" }));
+    await fireEvent.click(screen.getByTestId("scenarios-add"));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "New playbook…" }));
+    const dialog = await screen.findByRole("dialog", { name: "New playbook" });
+    await fireEvent.input(within(dialog).getByLabelText("Name"), { target: { value: "Install Docker" } });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    // The name is taken in «Mine»: the next free one.
+    await waitFor(() => expect(onEditRecipe).toHaveBeenCalledWith("/data/scripts/install-docker-2.yml"));
   });
 
   it("brings back the shipped ones «Mine» lacks", async () => {
@@ -261,33 +463,16 @@ describe("Scenarios panel", () => {
     await waitFor(() => expect(env.saved).toEqual(SHIPPED_FILES.filter((f) => !["install-docker.sh", "install-docker.yml"].includes(f))));
   });
 
-  it("makes a new recipe and a new playbook from a name and opens them", async () => {
-    const { onEditRecipe } = show();
-    await fireEvent.click(screen.getByTestId("scenarios-add"));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: "New recipe…" }));
-    await fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("Enter a name");
-    await fireEvent.input(screen.getByLabelText("Name"), { target: { value: "Restart nginx" } });
-    await fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(onEditRecipe).toHaveBeenCalledWith("/data/scripts/restart-nginx.sh"));
-    await fireEvent.click(screen.getByTestId("scenarios-add"));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: "New playbook…" }));
-    const dialog = await screen.findByRole("dialog", { name: "New playbook" });
-    await fireEvent.input(within(dialog).getByLabelText("Name"), { target: { value: "Install Docker" } });
-    await fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
-    // The name is taken in «Mine»: the next free one.
-    await waitFor(() => expect(onEditRecipe).toHaveBeenCalledWith("/data/scripts/install-docker-2.yml"));
-  });
-
   it("shows the runs, server by server, and sends a failure to the assistant", async () => {
     const { recipeRun } = await import("../api");
     vi.mocked(recipeRun).mockResolvedValueOnce({ stdout: "", stderr: "boom\n", exitCode: 3 });
     const { onAsk } = show();
     await fireEvent.click(await screen.findByText("Greet"));
-    const detail = await screen.findByTestId("recipe-detail");
+    const detail = await screen.findByTestId("recipe-form");
     await fireEvent.click(within(within(detail).getAllByTestId("target-row")[0]).getByRole("checkbox"));
     await fireEvent.input(within(detail).getByLabelText(/Who/), { target: { value: "me" } });
-    await fireEvent.click(within(detail).getByTestId("recipe-check"));
+    await fireEvent.click(within(detail).getByTestId("recipe-run"));
+    await fireEvent.click(within(detail).getByRole("button", { name: "Back to the list" }));
     await fireEvent.click(screen.getByTestId("scenarios-runs-tab"));
     const runs = (await screen.findByTestId("scenarios-runs")).querySelector("section")!;
     await waitFor(() => expect(within(runs).getByText(/failed · boom/)).toBeInTheDocument());
@@ -295,5 +480,10 @@ describe("Scenarios panel", () => {
     expect(within(runs).getByText("exit 3")).toBeInTheDocument();
     await fireEvent.click(within(runs).getByRole("button", { name: "Ask the assistant" }));
     expect(onAsk).toHaveBeenCalledWith("s-web-1", expect.stringContaining("Exit code: 3"));
+    // Back to the list, and the runs open again with the pick kept.
+    await fireEvent.click(runs.closest("[data-testid='scenarios-panel']")!.querySelector("[aria-label='Back to the list']")!);
+    expect(await screen.findByTestId("scenarios-list")).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId("scenarios-runs-tab"));
+    expect(await screen.findByTestId("scenarios-runs")).toBeInTheDocument();
   });
 });

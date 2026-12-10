@@ -52,7 +52,6 @@
     local,
     doc,
     servers,
-    connected,
     shell,
     serverId,
     prod,
@@ -68,7 +67,6 @@
     local: boolean;
     doc: EditorDoc;
     servers: ServerProfile[];
-    connected: ReadonlySet<string>;
     /** The shell the tab runs: a playbook run is typed only into a POSIX one. */
     shell: CdShell;
     /** The server the project is on; null — this computer. */
@@ -499,7 +497,6 @@
     open={dialog !== null}
     overview={ansible}
     {servers}
-    {connected}
     {local}
     {library}
     initial={dialog ?? { check: true }}

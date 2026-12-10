@@ -61,11 +61,12 @@ import { DEFAULT_FAVORITE_BRANCHES, sanitizeFavoriteBranches } from "../git/gitr
 import type { LogScope } from "../git/git";
 import {
   sanitizeBookmarks,
-  sanitizeScenarioTab,
+  sanitizeFolders,
+  sanitizeMembers,
   sanitizeSeeded,
   sanitizeSources,
+  type LibraryFolder,
   type ProjectBookmark,
-  type ScenarioTab,
   type SeedState,
 } from "../scenarios/bookmarks";
 import { defaultAiSettings, sanitizeAiSettings, type AiSettings } from "../ai/ai";
@@ -304,10 +305,13 @@ export interface Settings {
   // pipelines or their runs. Where the runs cannot be read, the pipelines show.
   ciTab: "pipelines" | "runs";
   // Scenarios (ADR 0071): folders of this computer the recipe library reads,
-  // the projects pinned to its "Projects" group, and the panel's last tab.
+  // the projects pinned to its "Projects" group, the folders the user made in
+  // the panel's list, and what is filed into them (ADR 0091) — membership only,
+  // files stay where they are.
   scenarioSources: string[];
   scenarioProjects: ProjectBookmark[];
-  scenarioTab: ScenarioTab;
+  scenarioFolders: LibraryFolder[];
+  scenarioMembers: Record<string, string>;
   // The shipped recipes and playbooks written into "Mine" (ADR 0072): by file,
   // the fingerprint of the text written and its language — a file still so is
   // written anew by a later build, a changed or deleted one never. Read
@@ -500,7 +504,8 @@ const DEFAULTS: Settings = {
   ciTab: "pipelines",
   scenarioSources: [],
   scenarioProjects: [],
-  scenarioTab: "library",
+  scenarioFolders: [],
+  scenarioMembers: {},
   scenarioSeeded: {},
   playbookNode: null,
   hiddenPanels: [],
@@ -620,6 +625,7 @@ function mergeHighlightRules(raw: unknown): HighlightRule[] {
 function load(): Settings {
   try {
     const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
+    const scenarioFolders = sanitizeFolders(raw.scenarioFolders);
     return {
       ...DEFAULTS,
       ...raw,
@@ -678,7 +684,8 @@ function load(): Settings {
       ciTab: raw.ciTab === "runs" ? "runs" : "pipelines",
       scenarioSources: sanitizeSources(raw.scenarioSources),
       scenarioProjects: sanitizeBookmarks(raw.scenarioProjects),
-      scenarioTab: sanitizeScenarioTab(raw.scenarioTab),
+      scenarioFolders,
+      scenarioMembers: sanitizeMembers(raw.scenarioMembers, scenarioFolders),
       scenarioSeeded: sanitizeSeeded(raw.scenarioSeeded),
       playbookNode: typeof raw.playbookNode === "string" && raw.playbookNode ? raw.playbookNode : null,
       hiddenPanels: sanitizeHiddenPanels(raw.hiddenPanels),
@@ -711,6 +718,8 @@ function load(): Settings {
       gitFavoriteBranches: [...DEFAULT_FAVORITE_BRANCHES],
       scenarioSources: [],
       scenarioProjects: [],
+      scenarioFolders: [],
+      scenarioMembers: {},
       scenarioSeeded: {},
       hiddenPanels: [],
       topbar: [...DEFAULT_TOPBAR],
@@ -772,6 +781,8 @@ export function resetSettings(): void {
     gitFavoriteBranches: [...DEFAULT_FAVORITE_BRANCHES],
     scenarioSources: [],
     scenarioProjects: [],
+    scenarioFolders: [],
+    scenarioMembers: {},
     // The files in «Mine» outlive a reset — so does what the app knows of them:
     // a shipped recipe the user deleted does not come back.
     scenarioSeeded: { ...settings.scenarioSeeded },
@@ -807,6 +818,8 @@ export function applyImportedSettings(raw: unknown): void {
     gitFavoriteBranches: [...DEFAULT_FAVORITE_BRANCHES],
     scenarioSources: [],
     scenarioProjects: [],
+    scenarioFolders: [],
+    scenarioMembers: {},
     scenarioSeeded: {},
     hiddenPanels: [],
     topbar: [...DEFAULT_TOPBAR],
@@ -830,6 +843,8 @@ export function applyImportedSettings(raw: unknown): void {
     "dockerRegistries",
     "scenarioSources",
     "scenarioProjects",
+    "scenarioFolders",
+    "scenarioMembers",
     "scenarioSeeded",
     "hiddenPanels",
     "topbar",
@@ -864,7 +879,8 @@ export function applyImportedSettings(raw: unknown): void {
   next.hiddenPanels = sanitizeHiddenPanels(r.hiddenPanels);
   next.scenarioSources = sanitizeSources(r.scenarioSources);
   next.scenarioProjects = sanitizeBookmarks(r.scenarioProjects);
-  next.scenarioTab = sanitizeScenarioTab(next.scenarioTab);
+  next.scenarioFolders = sanitizeFolders(r.scenarioFolders);
+  next.scenarioMembers = sanitizeMembers(r.scenarioMembers, next.scenarioFolders);
   next.scenarioSeeded = sanitizeSeeded(r.scenarioSeeded);
   next.playbookNode = typeof next.playbookNode === "string" && next.playbookNode ? next.playbookNode : null;
   next.topbar = sanitizeTopbar(r.topbar, knownBuiltins(r.topbarKnown));

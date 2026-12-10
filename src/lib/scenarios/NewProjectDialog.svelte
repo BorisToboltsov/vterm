@@ -18,7 +18,6 @@
     parent,
     where,
     servers,
-    connected,
     onclose,
     oncreate,
   }: {
@@ -30,7 +29,6 @@
     /** "server:path" as the dialog names the place. */
     where: string;
     servers: ServerProfile[];
-    connected: ReadonlySet<string>;
     onclose: () => void;
     oncreate: (root: string) => void;
   } = $props();
@@ -77,7 +75,7 @@
       oninput={() => (problem = "")}
     />
     <p class="text-muted">{t("scenarios.newProject.servers")}</p>
-    <TargetPicker {servers} bind:selected={picked} {connected} hideStatus testid="new-project-targets" />
+    <TargetPicker {servers} bind:selected={picked} testid="new-project-targets" />
     <p class="text-meta text-muted">{t("scenarios.newProject.hint")}</p>
     {#if problem}<p class="text-meta text-danger" role="alert">{problem}</p>{/if}
     <div class="flex justify-end gap-2">

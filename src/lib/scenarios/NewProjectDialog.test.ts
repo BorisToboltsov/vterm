@@ -48,7 +48,7 @@ const web: ServerProfile = {
 function show() {
   const oncreate = vi.fn();
   render(NewProjectDialog, {
-    props: { open: true, sessionId: "s1", local: false, parent: "/home/u", where: "web-1:/home/u", servers: [web], connected: new Set<string>(), onclose: vi.fn(), oncreate },
+    props: { open: true, sessionId: "s1", local: false, parent: "/home/u", where: "web-1:/home/u", servers: [web], onclose: vi.fn(), oncreate },
   });
   return oncreate;
 }
