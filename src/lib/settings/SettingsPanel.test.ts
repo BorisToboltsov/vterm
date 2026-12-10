@@ -190,7 +190,7 @@ describe("SettingsPanel — backup", () => {
     await userEvent.click(screen.getByTestId("backup-import"));
     await userEvent.click(await screen.findByTestId("backup-import-confirm"));
 
-    await waitFor(() => expect(importBackup).toHaveBeenCalledWith("/in/settings.zip", null, false, false, null));
+    await waitFor(() => expect(importBackup).toHaveBeenCalledWith("/in/settings.zip", null, false, false, false, null));
     const msg = await screen.findByTestId("backup-msg");
     expect(msg).toHaveTextContent(/Settings applied/);
     expect(msg).not.toHaveTextContent(/server/i);
@@ -223,7 +223,7 @@ describe("SettingsPanel — backup", () => {
     expect(await screen.findByTestId("backup-local-dbs-plan")).toHaveTextContent("1 to add, 1 already here");
     await userEvent.click(screen.getByTestId("backup-import-confirm"));
     await waitFor(() => expect(importBackup).toHaveBeenCalledOnce());
-    const added = importBackup.mock.calls[0][4] as { id: string; hasSavedPassword: boolean }[];
+    const added = importBackup.mock.calls[0][5] as { id: string; hasSavedPassword: boolean }[];
     expect(added.map((d) => d.id)).toEqual(["new"]);
     expect(added[0].hasSavedPassword).toBe(false);
     expect(await screen.findByTestId("backup-msg")).toHaveTextContent(/Added 1 database\(s\) of this computer/);
@@ -245,7 +245,7 @@ describe("SettingsPanel — backup", () => {
     await userEvent.click(await screen.findByTestId("backup-take-local-dbs"));
     await userEvent.click(screen.getByTestId("backup-import-confirm"));
     await waitFor(() => expect(importBackup).toHaveBeenCalledOnce());
-    expect(importBackup.mock.calls[0][4]).toBeNull();
+    expect(importBackup.mock.calls[0][5]).toBeNull();
   });
 
   it("a backup that cannot be read is an error, not an empty preview", async () => {

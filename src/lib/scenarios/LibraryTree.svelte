@@ -26,6 +26,7 @@
     collapsed,
     query,
     serverName,
+    internal = () => false,
     sources,
     onRemoveSource,
     ghost = $bindable(null),
@@ -52,6 +53,8 @@
     collapsed: ReadonlySet<string>;
     query: string;
     serverName: (id: string | null) => string;
+    /** Whether a project's root lies in the library's own folder (ADR 0095) — the badge it carries. */
+    internal: (root: string) => boolean;
     /** The folders the library reads besides «Mine». */
     sources: readonly string[];
     onRemoveSource: (dir: string) => void;
@@ -419,7 +422,8 @@
         {/if}
         <Icon name="package" size={13} class={ansible ? "text-warn" : "text-accent"} />
         <span class="min-w-0 flex-1 truncate text-text">{r.name}</span>
-        <span class="shrink-0 rounded px-1.5 text-caption {ansible ? "bg-warn/15 text-warn" : "bg-accent/15 text-accent"}">{ansible ? "Ansible" : "Terraform"}</span>
+        {#if internal(r.entry.b.root)}<span class="shrink-0 rounded bg-edge px-1 text-caption text-muted">{t("scenarios.project.internal")}</span>{/if}
+        <span class="shrink-0 rounded px-1.5 text-caption {ansible ? 'bg-warn/15 text-warn' : 'bg-accent/15 text-accent'}">{ansible ? "Ansible" : "Terraform"}</span>
       </div>
     {:else if r.kind === "playbook"}
       {#if r.file}

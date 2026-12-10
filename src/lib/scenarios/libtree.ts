@@ -10,6 +10,15 @@ import { itemMatches, itemName, type FoundProject, type LibraryItem } from "./re
 /** The key a project is known by in the list: its place, apart from any file path. */
 export const projectKey = (b: ProjectBookmark): string => `${b.serverId ?? "local"}:${b.root}`;
 
+/** Whether `root` lies under `dir` (either written with `\` or `/`), and is not the folder itself. */
+export function insideDir(root: string, dir: string): boolean {
+  if (!dir) return false;
+  const norm = (p: string): string => p.replace(/\\/g, "/").replace(/\/+$/, "");
+  const a = norm(root);
+  const b = norm(dir);
+  return a !== b && a.startsWith(`${b}/`);
+}
+
 /** The settings' key of a library file. */
 export const memberKeyOfItem = (id: string): string => `item:${id}`;
 

@@ -37,6 +37,7 @@
   let {
     item = null,
     entry = null,
+    internal = false,
     /** The playbook file of the project that is picked, when one is. */
     playbookFile = null,
     playbooks,
@@ -54,6 +55,7 @@
     onpin,
     onedit,
     ondelete,
+    ondeleteproject = undefined,
     onback,
     onask,
   }: {
@@ -61,6 +63,8 @@
     item?: LibraryItem | null;
     /** A project of the list. */
     entry?: ProjectEntry | null;
+    /** The project lies in the library's own folder (ADR 0095). */
+    internal?: boolean;
     playbookFile?: string | null;
     /** The playbook file names a project holds; null — its place is not
      *  reachable; undefined — not read yet, so nothing is said. */
@@ -84,6 +88,8 @@
     onedit?: () => void;
     /** Delete it (the app's own folder only). */
     ondelete?: () => void;
+    /** Delete the project of the library's folder — its files with it (ADR 0095). */
+    ondeleteproject?: () => void;
     /** Back to the list (a narrow panel). */
     onback?: () => void;
     onask?: (run: RecipeRunRecord, host: RunHost) => void;
@@ -190,6 +196,7 @@
       </span>
     {/if}
     {#if entry}<span class="shrink-0 rounded px-1.5 text-caption {ansible ? 'bg-warn/15 text-warn' : 'bg-accent/15 text-accent'}">{ansible ? "Ansible" : "Terraform"}</span>{/if}
+    {#if entry && internal}<span class="shrink-0 rounded bg-edge px-1.5 text-caption text-muted" use:tooltip={t("scenarios.project.internalHint")}>{t("scenarios.project.internal")}</span>{/if}
     <div class="ml-auto flex shrink-0 items-center gap-1">
       {#if item}
         <div class="flex items-center gap-0.5" role="tablist">
@@ -414,9 +421,15 @@
         <button type="button" class="flex items-center gap-1 rounded border border-accent/50 bg-accent/10 px-2.5 py-1 text-xs text-accent" onclick={() => onopenproject(entry.b)}>
           <Icon name="arrowRight" size={12} />{t("scenarios.project.open")}
         </button>
-        <button type="button" class="rounded border border-edge px-2.5 py-1 text-xs text-text hover:border-accent" onclick={() => onpin(entry)}>
-          {entry.source ? t("scenarios.project.pin") : t("scenarios.project.unpin")}
-        </button>
+        {#if internal && ondeleteproject}
+          <button type="button" class="rounded border border-danger/50 px-2.5 py-1 text-xs text-danger hover:bg-danger/10" data-testid="project-delete" onclick={ondeleteproject}>
+            {t("scenarios.project.deleteFromLibrary")}
+          </button>
+        {:else}
+          <button type="button" class="rounded border border-edge px-2.5 py-1 text-xs text-text hover:border-accent" onclick={() => onpin(entry)}>
+            {entry.source ? t("scenarios.project.pin") : t("scenarios.project.unpin")}
+          </button>
+        {/if}
       </div>
     </div>
   {/if}

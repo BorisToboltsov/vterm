@@ -145,6 +145,8 @@ export const DIAG_CODES = [
   "recipe-failed",
   // The Scenarios list (ADR 0091): a project's playbook names could not be read.
   "project-unlisted",
+  // A project was copied into the library's own folder (ADR 0095).
+  "project-import",
   "poll-failed",
   "poll-back",
   "probe-unread",

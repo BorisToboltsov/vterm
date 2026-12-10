@@ -23,6 +23,8 @@ import {
   iacRead,
   iacRun,
   iacTemp,
+  projectDelete,
+  projectImport,
   recipeDelete,
   recipeRun,
   recipeSave,
@@ -35,6 +37,7 @@ import {
 import { diag, orNull, swallow, swallowed } from "../api/diag";
 import { REFUSAL_TITLE, sudoAnswer, triedNote, type SudoAnswer } from "../sudo/sudo";
 import { parentOf, joinPath } from "../files/fspath";
+import { isPinned, togglePin, type ProjectBookmark } from "../scenarios/bookmarks";
 import { currentLocale, DEFAULT_LOCALE, isLocale, resolve, type MessageKey } from "../i18n";
 import { loadYaml, parseYaml } from "../pipeline/yamldoc";
 import { settings } from "../settings/settings.svelte";
@@ -43,7 +46,7 @@ import { COLLECTOR_FILE, EVENTS_FILE, CATALOG_INVENTORY_FILE, carriedName } from
 import { emptyRun, feedRun, runEnded, type AnsibleRun } from "../scenarios/ansibleevents";
 import { parseIniInventory, parseInventoryJson, type Inventory } from "../scenarios/inventory";
 import { cfgInventory, inventoryCandidates, playbookCandidate, projectSigns, type ProjectKind } from "../scenarios/project";
-import { projectEntries, projectKey } from "../scenarios/libtree";
+import { insideDir, projectEntries, projectKey } from "../scenarios/libtree";
 import {
   foundProjects,
   isPlaybookFile,
@@ -264,6 +267,42 @@ export async function loadProjectPlaybooks(openSessionOf: (serverId: string) => 
     }
   }
   playbooks = next;
+}
+
+// ── The library's projects (ADR 0095) ─────────────────────────────────────────
+
+/** Whether a project's root lies in the library's projects folder: the copy the app owns. */
+export const isLibraryProject = (root: string): boolean => insideDir(root, scan?.projectsDir ?? "");
+
+/**
+ * Copy a folder of this computer into the library's projects folder (ADR 0095)
+ * and pin it there; the copy's root. The original stays where it is — the
+ * copy is what `.git` and `node_modules` are left out of.
+ */
+export async function importProjectIntoLibrary(src: string): Promise<string> {
+  const res = await projectImport(src, "");
+  diag.info(SOURCE, "a project was copied into the library", { root: res.root, files: res.files }, { code: "project-import" });
+  return res.root;
+}
+
+/** Delete a project of the library's folder — the copy an import made — and read the library again. */
+export async function deleteLibraryProject(root: string): Promise<void> {
+  await projectDelete(root);
+  await loadLibrary();
+}
+
+/**
+ * Write a new Ansible project into the library's projects folder (ADR 0095) and
+ * pin it there; its root. A project of the library runs on this computer, so
+ * its inventory answers here.
+ */
+export async function scaffoldLibraryProject(name: string, inventory: string): Promise<string> {
+  const dir = scan?.projectsDir;
+  if (!dir) throw new Error("the library was not read yet");
+  const root = await scaffoldAnsibleProject("", true, dir, name, inventory);
+  const b: ProjectBookmark = { kind: "ansible", root, serverId: null };
+  if (!isPinned(settings.scenarioProjects, b)) settings.scenarioProjects = togglePin(settings.scenarioProjects, b);
+  return root;
 }
 
 // ── Runs of a recipe ──────────────────────────────────────────────────────────

@@ -13,6 +13,8 @@ const env = vi.hoisted(() => ({
   runs: [] as { sid: string; mode: string }[],
   saved: [] as string[],
   deleted: [] as string[],
+  imported: [] as string[],
+  deletedProjects: [] as string[],
   folder: null as string | null,
   listing: [] as { name: string; isDir: boolean }[],
   mine: [] as { name: string; text: string }[],
@@ -22,6 +24,7 @@ vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api")>()),
   recipesScan: vi.fn(async (sources: string[]) => ({
     dir: "/data/scripts",
+    projectsDir: "/data/projects",
     files: [
       ...env.mine.map((f) => ({ path: `/data/scripts/${f.name}`, dir: "/data/scripts", name: f.name, text: f.text, modified: 0 })),
       ...(sources.includes("/repo") ? [{ path: "/repo/plain.sh", dir: "/repo", name: "plain.sh", text: "echo hi\n", modified: 0 }] : []),
@@ -35,6 +38,13 @@ vi.mock("../api", async (importOriginal) => ({
     unreadable: ["/gone"],
     skipped: 0,
   })),
+  projectImport: vi.fn(async (src: string) => {
+    env.imported.push(src);
+    return { root: "/data/projects/infra", files: 3, skippedDirs: 1, skippedFiles: 0 };
+  }),
+  projectDelete: vi.fn(async (root: string) => {
+    env.deletedProjects.push(root);
+  }),
   recipeRun: vi.fn(async (sid: string, r: { mode: string }) => {
     env.runs.push({ sid, mode: r.mode });
     return r.mode === "check" ? { stdout: "would change\n", stderr: "", exitCode: 1 } : { stdout: "done\n", stderr: "", exitCode: 0 };
@@ -140,6 +150,8 @@ beforeEach(() => {
   env.runs.length = 0;
   env.saved.length = 0;
   env.deleted.length = 0;
+  env.imported.length = 0;
+  env.deletedProjects.length = 0;
   env.folder = null;
   env.listing = [{ name: "site.yml", isDir: false }, { name: "deploy.yml", isDir: false }];
   env.mine = [
@@ -411,7 +423,7 @@ describe("Scenarios panel", () => {
     expect(within(detail).getByTestId("run-bar")).toBeInTheDocument();
   });
 
-  it("adds a project folder of this computer — only one that is a project", async () => {
+  it("adds a project folder of this computer — only one that is a project; kept in place it is only pinned", async () => {
     settings.scenarioProjects = [];
     show();
     await screen.findByText("Greet");
@@ -425,7 +437,47 @@ describe("Scenarios panel", () => {
     env.listing = [{ name: "ansible.cfg", isDir: false }];
     await fireEvent.click(screen.getByTestId("scenarios-add"));
     await fireEvent.click(await screen.findByRole("menuitem", { name: "Add a project folder…" }));
+    // A project is asked how it lands (ADR 0095); kept in place, it is pinned as it is.
+    await screen.findByTestId("import-project-dir");
+    await fireEvent.click(screen.getByTestId("addproject-keep"));
     await waitFor(() => expect(settings.scenarioProjects).toEqual([{ kind: "ansible", root: "/home/me/infra", serverId: null }]));
+    expect(env.imported).toEqual([]);
+  });
+
+  it("an added project folder can be imported as a copy into the library, and deleted from there with its files", async () => {
+    settings.scenarioProjects = [];
+    show();
+    await screen.findByText("Greet");
+    env.folder = "/home/me/infra";
+    env.listing = [{ name: "ansible.cfg", isDir: false }];
+    await fireEvent.click(screen.getByTestId("scenarios-add"));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Add a project folder…" }));
+    expect(await screen.findByTestId("import-project-dir")).toHaveTextContent("/home/me/infra");
+    await fireEvent.click(screen.getByTestId("addproject-import"));
+    // The copy lands under the library's folder, pinned there and picked: its card shows.
+    await waitFor(() => expect(env.imported).toEqual(["/home/me/infra"]));
+    await waitFor(() => expect(settings.scenarioProjects).toEqual([{ kind: "ansible", root: "/data/projects/infra", serverId: null }]));
+    const card = await screen.findByTestId("project-card");
+    // Its card carries no unpin: the library's copy is deleted, files and all, after a question.
+    expect(within(card).queryByRole("button", { name: "Unpin" })).toBeNull();
+    await fireEvent.click(within(card).getByTestId("project-delete"));
+    expect(await screen.findByText(/\/data\/projects\/infra and everything in it will be deleted/)).toBeInTheDocument();
+    await fireEvent.click(screen.getAllByRole("button", { name: "Delete from the library" }).at(-1)!);
+    await waitFor(() => expect(env.deletedProjects).toEqual(["/data/projects/infra"]));
+    await waitFor(() => expect(settings.scenarioProjects).toEqual([]));
+    expect(await screen.findByText("Greet")).toBeInTheDocument();
+  });
+
+  it("a project of the library's folder is badged in the list; one kept in place is not", async () => {
+    settings.scenarioProjects = [
+      { kind: "ansible", root: "/data/projects/infra", serverId: null },
+      { kind: "ansible", root: "/home/proj", serverId: null },
+    ];
+    show();
+    await screen.findByText("Greet");
+    const rows = screen.getAllByTestId("project-row");
+    expect(rows.find((r) => r.textContent?.includes("infra"))!.textContent).toContain("in the library");
+    expect(rows.find((r) => r.textContent?.includes("proj"))!.textContent).not.toContain("in the library");
   });
 
   it("makes a new folder, a new recipe and a new playbook from a name and opens them", async () => {

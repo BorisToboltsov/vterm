@@ -1170,7 +1170,8 @@ Git: каждый поворот одного радиуса (8 px), связи 
   — проект в списке и карточке (Ansible `text-warn`, Terraform `text-accent`).
 - **Список** — дерево (`role="tree"`, строка 24 px), шапка одной строкой: `FilterField`, «Прогоны» со
   счётчиком, обновление, «+». Папка — шеврон, `folder`, счётчик содержимого; проект — шеврон у
-  Ansible, `package`, чип вида (`bg-warn/15 text-warn` / `bg-accent/15 text-accent`); плейбук проекта —
+  Ansible, `package`, чип вида (`bg-warn/15 text-warn` / `bg-accent/15 text-accent`), внутренний —
+  ещё чип «в библиотеке» `bg-edge text-muted` (ADR 0095); плейбук проекта —
   `gearPlay` 12 px, имя `font-mono`, направляющие `border-l border-muted/30`; рецепт без шапки —
   значок `text-warn` и «без шапки». Карточка рядом в широкой панели, вместо списка — в узкой.
 - **Карточка** — заголовок (чипы `sudo` и происхождения `bg-edge`, вкладки «Запуск | Код») и под ним
@@ -1178,7 +1179,8 @@ Git: каждый поворот одного радиуса (8 px), связи 
   «▶ … на N» (`border-accent/50 bg-accent/10 text-accent`; «Выполнить» с продом — `danger`). Параметры
   — сетка «подпись — поле»; серверы — `ServerPicker`: точка `bg-ok` (сессия открыта) или рамка
   `border-muted` (подключится при запуске), прод — чип `bg-danger/15 text-danger`; рядом при
-  `@min-[36rem]`.
+  `@min-[36rem]`. У внутреннего проекта вместо «Открепить» — «Удалить из библиотеки»
+  (`border-danger/50 text-danger`), после вопроса (ADR 0095).
 - **Полоса проекта** над списком файлов (ADR 0077, [ProjectStrip](../src/lib/files/ProjectStrip.svelte)) —
   `border-accent/35 bg-accent/5`: значок типа в его тоне, «Тип · имя версия» (у Ansible и Terraform —
   со стрелкой в «Сценарии»), кнопки команд — рамочные `text-meta`, главная — `border-accent/50 bg-accent/10

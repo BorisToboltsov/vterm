@@ -62,6 +62,7 @@
       backupMsg = [
         t("settings.backupExported"),
         done.scriptsSkipped > 0 ? t("settings.backupScriptsSkipped", { count: done.scriptsSkipped }) : "",
+        done.projectsSkipped > 0 ? t("settings.backupProjectsSkipped", { count: done.projectsSkipped }) : "",
       ]
         .filter(Boolean)
         .join(" ");
@@ -102,6 +103,7 @@
         choice.catalog,
         choice.recordings,
         choice.scripts,
+        choice.projects,
         choice.localDatabases,
       );
       const appliedSettings = choice.settings && !!result.settings;
@@ -127,6 +129,7 @@
       if (result.recordings !== null)
         parts.push(t("settings.restoredRecordings", { count: result.recordings }));
       if (result.scripts != null) parts.push(t("settings.restoredScripts", { count: result.scripts }));
+      if (result.projects != null) parts.push(t("settings.restoredProjects", { count: result.projects }));
       backupMsg = parts.length ? parts.join(" ") : t("settings.restoredNothing");
     } catch (e) {
       backupErr = true;

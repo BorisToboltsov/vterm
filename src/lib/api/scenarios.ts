@@ -28,6 +28,8 @@ export interface SourceFolder {
 export interface RecipeScan {
   /** The app's own recipes folder. */
   dir: string;
+  /** The library's projects folder (ADR 0095), beside `dir`. */
+  projectsDir: string;
   files: RecipeFile[];
   /** Each source and the folders in it, listed. */
   folders: SourceFolder[];
@@ -62,6 +64,27 @@ export function recipeSave(name: string, text: string, replace: boolean): Promis
 /** Delete a recipe or a playbook of the app's own folder. */
 export function recipeDelete(path: string): Promise<void> {
   return call<void>("recipe_delete", { path });
+}
+
+/** What copying a project into the library did (mirror of `scenarios::ProjectImport`). */
+export interface ProjectImport {
+  /** The folder the copy landed in, under the library's projects folder. */
+  root: string;
+  files: number;
+  /** Folder occurrences left out (.git, node_modules…). */
+  skippedDirs: number;
+  /** Symlinks left out. */
+  skippedFiles: number;
+}
+
+/** Copy a folder of this computer into the library's projects folder (ADR 0095); what the copy did. */
+export function projectImport(src: string, name = ""): Promise<ProjectImport> {
+  return call<ProjectImport>("project_import", { src, name });
+}
+
+/** Delete a project of the library's projects folder — the copy an import made (ADR 0095). */
+export function projectDelete(root: string): Promise<void> {
+  return call<void>("project_delete", { root });
 }
 
 /**

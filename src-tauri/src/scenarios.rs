@@ -87,6 +87,9 @@ pub struct SourceFolder {
 pub struct RecipeScan {
     /// The app's own recipes folder (created on first save).
     pub dir: String,
+    /// The library's projects folder (ADR 0095), beside the recipes one — the
+    /// path told, whether anything is in it yet.
+    pub projects_dir: String,
     pub files: Vec<RecipeFile>,
     /// Each source and the folders in it, listed (not the app's own folder).
     pub folders: Vec<SourceFolder>,
@@ -218,6 +221,9 @@ fn scan_dir(dir: &Path, own: bool, scan: &mut RecipeScan) {
 pub fn scan(own: &Path, sources: &[String]) -> RecipeScan {
     let mut out = RecipeScan {
         dir: own.to_string_lossy().into_owned(),
+        projects_dir: projects_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         ..RecipeScan::default()
     };
     scan_dir(own, true, &mut out);
@@ -321,6 +327,235 @@ pub fn recipe_delete(path: String) -> AppResult<()> {
     }
     std::fs::remove_file(&p).map_err(|e| AppError::Message(format!("delete the recipe: {e}")))?;
     tracing::info!(source = "scenarios", path = %path, "a recipe was deleted");
+    Ok(())
+}
+
+// ── The library's projects (ADR 0095) ─────────────────────────────────────────
+
+/// The projects folder in the app's data directory, beside the recipes one —
+/// where a project made or imported inside the app lives (ADR 0095).
+pub fn projects_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("su", "vcore", "vterm").map(|d| d.data_dir().join("projects"))
+}
+
+/// The largest a project imported into the library may be, and the most files
+/// it may have: a project, not a disk.
+pub const MAX_PROJECT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PROJECT_FILES: usize = 20_000;
+/// The folders an import leaves out — the user's copy keeps them; version
+/// control and dependencies are rebuilt from what is copied.
+pub const IMPORT_EXCLUDED: [&str; 6] = [
+    ".git",
+    ".terraform",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "node_modules",
+];
+
+/// One file a copy of a project takes: where it lands inside the copy (`/`-
+/// separated), where it is, and its size.
+pub struct WalkedFile {
+    pub rel: String,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// The files of the tree under `root`, sorted by where they land: the excluded
+/// folders ([`IMPORT_EXCLUDED`]) are left out — every occurrence counted — and
+/// so are symlinks, never followed. What walking found.
+pub fn walk_project(root: &Path) -> AppResult<(Vec<WalkedFile>, usize, usize)> {
+    let mut files = Vec::new();
+    let mut skipped_files = 0usize;
+    let mut skipped_dirs = 0usize;
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| AppError::Message(format!("read {}: {e}", dir.to_string_lossy())))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                skipped_files += 1;
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                skipped_files += 1;
+            } else if meta.is_dir() {
+                if IMPORT_EXCLUDED.contains(&name.as_str()) {
+                    skipped_dirs += 1;
+                } else {
+                    stack.push((entry.path(), child_rel));
+                }
+            } else {
+                files.push(WalkedFile {
+                    rel: child_rel,
+                    path: entry.path(),
+                    size: meta.len(),
+                });
+            }
+        }
+    }
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok((files, skipped_files, skipped_dirs))
+}
+
+/// What an import of a project into the library did (ADR 0095).
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectImport {
+    /// The folder the copy landed in, under the library's projects folder.
+    pub root: String,
+    /// Files written.
+    pub files: usize,
+    /// Folder occurrences left out (.git, node_modules…).
+    pub skipped_dirs: usize,
+    /// Symlinks left out.
+    pub skipped_files: usize,
+}
+
+/// The name a copy lands under: `name` when free, `name-2`, `name-3`… — the
+/// source folder is never touched.
+fn unique_component(dir: &Path, name: &str) -> String {
+    for n in 1..100 {
+        let candidate = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{name}-{n}")
+        };
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{name}-{}", crate::now_secs())
+}
+
+/// Copy the tree at `src` into `dir` under `name` (its own last segment when
+/// empty), a taken name getting a suffix: staged beside the destination and
+/// renamed over, so a copy that fails midway leaves nothing behind. The
+/// excluded folders stay out; past the size or count limits the copy is
+/// refused before it begins.
+pub fn import_project_into(dir: &Path, src: &Path, name: &str) -> AppResult<ProjectImport> {
+    if !src.is_dir() {
+        return Err(AppError::Message(format!(
+            "not a folder: {}",
+            src.to_string_lossy()
+        )));
+    }
+    let own = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let wanted = if name.trim().is_empty() {
+        own.as_str()
+    } else {
+        name.trim()
+    };
+    if wanted.starts_with('.')
+        || !crate::localfile::safe_component(wanted)
+        || IMPORT_EXCLUDED.contains(&wanted)
+    {
+        return Err(AppError::Message(format!("not a project name: {wanted}")));
+    }
+    let (files, skipped_files, skipped_dirs) = walk_project(src)?;
+    if files.len() > MAX_PROJECT_FILES {
+        return Err(AppError::Message(format!(
+            "the project has more than {MAX_PROJECT_FILES} files"
+        )));
+    }
+    if files.iter().map(|f| f.size).sum::<u64>() > MAX_PROJECT_BYTES {
+        return Err(AppError::Message(format!(
+            "the project is larger than {} MB",
+            MAX_PROJECT_BYTES / (1024 * 1024)
+        )));
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| AppError::Message(format!("create the projects folder: {e}")))?;
+    let final_name = unique_component(dir, wanted);
+    let staged = dir.join(format!(".{final_name}.vterm-tmp"));
+    // Debris of an import that failed before its cleanup: ours by name.
+    if staged.exists() {
+        std::fs::remove_dir_all(&staged)
+            .map_err(|e| AppError::Message(format!("clear the staged copy: {e}")))?;
+    }
+    std::fs::create_dir(&staged)
+        .map_err(|e| AppError::Message(format!("make the staged copy: {e}")))?;
+    for f in &files {
+        let dest = f
+            .rel
+            .split('/')
+            .fold(staged.clone(), |p, part| p.join(part));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| AppError::Message(format!("make {}: {e}", f.rel)))?;
+        }
+        if let Err(e) = std::fs::copy(&f.path, &dest) {
+            std::fs::remove_dir_all(&staged)
+                .log_debug("scenarios", "a staged project copy was not removed");
+            return Err(AppError::Message(format!("copy {}: {e}", f.rel)));
+        }
+    }
+    let done = dir.join(&final_name);
+    if let Err(e) = std::fs::rename(&staged, &done) {
+        std::fs::remove_dir_all(&staged)
+            .log_debug("scenarios", "a staged project copy was not removed");
+        return Err(AppError::Message(format!("finish the import: {e}")));
+    }
+    Ok(ProjectImport {
+        root: done.to_string_lossy().into_owned(),
+        files: files.len(),
+        skipped_dirs,
+        skipped_files,
+    })
+}
+
+/// Copy a folder of this computer into the library's projects folder (ADR
+/// 0095); what the copy did.
+#[tauri::command]
+pub fn project_import(src: String, name: String) -> AppResult<ProjectImport> {
+    let dir = projects_dir().ok_or_else(|| AppError::Message("no data directory".into()))?;
+    let out = import_project_into(&dir, Path::new(&src), &name)?;
+    tracing::info!(
+        source = "scenarios",
+        root = %out.root,
+        files = out.files,
+        "a project was imported into the library"
+    );
+    Ok(out)
+}
+
+/// Whether `path` is one project of the library: a folder directly in its
+/// projects folder, named safely — the only ones the app deletes.
+pub fn is_own_project(own: &Path, path: &Path) -> bool {
+    path.parent() == Some(own)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::localfile::safe_component)
+}
+
+/// Delete the project of the library at `root` — the copy an import made; a
+/// folder kept in place is only unpinned by the window.
+pub fn delete_project_in(own: &Path, root: &str) -> AppResult<()> {
+    let p = PathBuf::from(root);
+    if !is_own_project(own, &p) {
+        return Err(AppError::Message(format!(
+            "not a project of the library: {root}"
+        )));
+    }
+    std::fs::remove_dir_all(&p).map_err(|e| AppError::Message(format!("delete the project: {e}")))
+}
+
+/// Delete a project of the library's projects folder (ADR 0095).
+#[tauri::command]
+pub fn project_delete(root: String) -> AppResult<()> {
+    let own = projects_dir().ok_or_else(|| AppError::Message("no data directory".into()))?;
+    delete_project_in(&own, &root)?;
+    tracing::info!(source = "scenarios", root = %root, "a project of the library was deleted");
     Ok(())
 }
 
@@ -951,6 +1186,106 @@ mod tests {
         assert!(parse_remote_read(1, "").is_err());
         assert!(parse_remote_read(0, "x\n").is_err());
         assert!(remote_read("/tmp/vterm-iac.a/e", 5).ends_with("'/tmp/vterm-iac.a/e' 5"));
+    }
+
+    #[test]
+    fn a_project_is_imported_without_its_heavy_folders() {
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("infra");
+        std::fs::create_dir_all(root.join("roles/common/tasks")).unwrap();
+        std::fs::write(root.join("site.yml"), "- hosts: all").unwrap();
+        std::fs::write(root.join("roles/common/tasks/main.yml"), "[]").unwrap();
+        std::fs::write(root.join(".terraform.lock.hcl"), "# lock").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        std::fs::write(root.join("node_modules/x/y.js"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hostname", root.join("link")).unwrap();
+
+        let lib = tempfile::tempdir().unwrap();
+        let one = import_project_into(lib.path(), &root, "").unwrap();
+        assert!(one.root.ends_with("infra"), "{}", one.root);
+        let copied = lib.path().join("infra");
+        assert_eq!(
+            std::fs::read_to_string(copied.join("site.yml")).unwrap(),
+            "- hosts: all"
+        );
+        assert!(copied.join("roles/common/tasks/main.yml").is_file());
+        assert!(
+            copied.join(".terraform.lock.hcl").is_file(),
+            "a hidden lock file travels"
+        );
+        assert!(!copied.join(".git").exists(), ".git stays behind");
+        assert!(!copied.join("node_modules").exists());
+        #[cfg(unix)]
+        assert!(!copied.join("link").exists(), "a symlink is not followed");
+        assert_eq!(one.files, 3);
+        assert_eq!(one.skipped_dirs, 2);
+
+        // A taken name lands beside it; the first copy stays as it was.
+        let two = import_project_into(lib.path(), &root, "").unwrap();
+        assert!(two.root.ends_with("infra-2"), "{}", two.root);
+        assert_eq!(
+            std::fs::read_to_string(copied.join("site.yml")).unwrap(),
+            "- hosts: all"
+        );
+        for bad in ["../x", "a/b", ".hidden", ".git", "node_modules"] {
+            assert!(
+                import_project_into(lib.path(), &root, bad).is_err(),
+                "{bad}"
+            );
+        }
+        // A named copy lands under the name given, not the source's own.
+        let named = import_project_into(lib.path(), &root, "copy").unwrap();
+        assert!(named.root.ends_with("/copy"), "{}", named.root);
+    }
+
+    #[test]
+    fn a_project_past_the_limits_is_refused_and_leaves_nothing() {
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("big");
+        std::fs::create_dir_all(&root).unwrap();
+        let f = std::fs::File::create(root.join("blob")).unwrap();
+        f.set_len(MAX_PROJECT_BYTES + 1).unwrap();
+        drop(f);
+        let lib = tempfile::tempdir().unwrap();
+        assert!(import_project_into(lib.path(), &root, "").is_err());
+        assert_eq!(
+            std::fs::read_dir(lib.path()).unwrap().count(),
+            0,
+            "nothing is left behind"
+        );
+        assert!(import_project_into(lib.path(), Path::new("/no/such/folder"), "").is_err());
+    }
+
+    #[test]
+    fn only_a_project_of_the_library_is_deleted() {
+        let lib = tempfile::tempdir().unwrap();
+        let p = lib.path().join("infra");
+        std::fs::create_dir_all(p.join("roles")).unwrap();
+        std::fs::write(p.join("site.yml"), "- hosts: all").unwrap();
+        assert!(is_own_project(lib.path(), &p));
+        delete_project_in(lib.path(), &p.to_string_lossy()).unwrap();
+        assert!(!p.exists());
+        // Only a folder directly in the library's own: a file in one, a nested
+        // folder, an outside one, and the library folder itself are refused.
+        assert!(!is_own_project(
+            lib.path(),
+            &lib.path().join("x").join("site.yml")
+        ));
+        assert!(!is_own_project(lib.path(), lib.path()));
+        let outside = tempfile::tempdir().unwrap();
+        assert!(!is_own_project(lib.path(), outside.path()));
+        assert!(delete_project_in(lib.path(), "/etc").is_err());
+        let nested = lib.path().join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(delete_project_in(lib.path(), &nested.to_string_lossy()).is_err());
+        assert!(delete_project_in(lib.path(), &lib.path().to_string_lossy()).is_err());
+        assert!(
+            nested.exists(),
+            "nothing outside a project of the library is touched"
+        );
     }
 
     #[test]

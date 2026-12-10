@@ -4,6 +4,7 @@ import { libraryRecipe } from "./recipelib";
 import {
   buildLibraryRows,
   dropAllowed,
+  insideDir,
   memberKeyOfItem,
   memberKeyOfProject,
   moveMembers,
@@ -184,5 +185,18 @@ describe("filing things into the folders of the list", () => {
     const root = removeFolder(nested, members, "a");
     expect(root.folders).toEqual([folder("b", "B", null), folder("c", "C"), folder("d", "D", "b")]);
     expect(root.members).toEqual({ "item:/in-b.sh": "b", [memberKeyOfProject(pin("/p"))]: "b" });
+  });
+});
+
+describe("the library's own folder (ADR 0095)", () => {
+  it("a root inside it is the library's; the folder itself, a sibling prefix, and empty are not", () => {
+    expect(insideDir("/data/projects/infra", "/data/projects")).toBe(true);
+    expect(insideDir("/data/projects/a/b/site.yml", "/data/projects")).toBe(true);
+    // Either side may be written with backslashes, and the folder may end in one.
+    expect(insideDir("C:\\data\\projects\\infra", "C:\\data\\projects\\")).toBe(true);
+    expect(insideDir("C:/data/projects/infra", "C:\\data\\projects")).toBe(true);
+    expect(insideDir("/data/projects", "/data/projects")).toBe(false);
+    expect(insideDir("/data/projects-x/infra", "/data/projects")).toBe(false);
+    expect(insideDir("/data/projects/infra", "")).toBe(false);
   });
 });

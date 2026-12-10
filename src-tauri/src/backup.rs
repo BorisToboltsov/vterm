@@ -39,6 +39,8 @@ pub const SECTION_SETTINGS: &str = "settings";
 pub const SECTION_RECORDINGS: &str = "recordings";
 /// The recipes of the app's own folder (ADR 0071) — in a full backup only.
 pub const SECTION_SCRIPTS: &str = "scripts";
+/// The projects of the library's folder (ADR 0095) — in a full backup only.
+pub const SECTION_PROJECTS: &str = "projects";
 
 /// Backup preset kinds the user can choose to export.
 pub const KIND_SERVERS: &str = "servers";
@@ -51,6 +53,7 @@ pub const MANIFEST_NAME: &str = "manifest.json";
 pub const BACKUP_NAME: &str = "backup.json";
 pub const RECORDINGS_PREFIX: &str = "recordings/";
 pub const SCRIPTS_PREFIX: &str = "scripts/";
+pub const PROJECTS_PREFIX: &str = "projects/";
 
 /// Which data sections a chosen backup `kind` includes. The `servers` section
 /// carries the folder structure too; an unknown kind falls back to a full backup.
@@ -64,6 +67,7 @@ pub fn sections_for_kind(kind: &str) -> Vec<String> {
             SECTION_SETTINGS.into(),
             SECTION_RECORDINGS.into(),
             SECTION_SCRIPTS.into(),
+            SECTION_PROJECTS.into(),
         ],
     }
 }
@@ -153,6 +157,36 @@ pub fn script_entries(zip: &mut Archive) -> AppResult<Vec<(usize, String)>> {
             continue;
         };
         if let Some(safe) = safe_script_name(&name) {
+            out.push((i, safe));
+        }
+    }
+    Ok(out)
+}
+
+/// Reduce an archive's `projects/<rel>` entry to a safe relative path, against
+/// zip-slip like [`safe_script_name`]]: every segment a safe component. A
+/// project of the library is a folder, so one segment alone — a directory
+/// entry, or the prefix itself — is `None`.
+pub fn safe_project_path(entry: &str) -> Option<String> {
+    let rest = entry.strip_prefix(PROJECTS_PREFIX)?;
+    if !crate::localfile::safe_rel(rest) || !rest.contains('/') {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// The projects of the library an archive carries: (entry index, safe relative
+/// path, at least `name/file`).
+pub fn project_entries(zip: &mut Archive) -> AppResult<Vec<(usize, String)>> {
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let f = zip
+            .by_index(i)
+            .map_err(|e| AppError::Message(format!("read archive entry: {e}")))?;
+        let Ok(name) = f.name() else {
+            continue;
+        };
+        if let Some(safe) = safe_project_path(&name) {
             out.push((i, safe));
         }
     }
@@ -300,6 +334,8 @@ pub struct BackupContents {
     pub recordings: Option<usize>,
     /// How many recipes it carries; None when it has no scripts section.
     pub scripts: Option<usize>,
+    /// How many project files it carries; None when it has no projects section.
+    pub projects: Option<usize>,
 }
 
 /// Read what a backup file (`.zip` archive or legacy JSON) holds.
@@ -315,6 +351,7 @@ pub fn read_contents(bytes: Vec<u8>) -> AppResult<BackupContents> {
             local_databases: Some(doc.local_databases),
             recordings: None,
             scripts: None,
+            projects: None,
         });
     }
     let (mut zip, manifest, doc) = open_archive(bytes)?;
@@ -325,6 +362,11 @@ pub fn read_contents(bytes: Vec<u8>) -> AppResult<BackupContents> {
     };
     let scripts = if manifest.has(SECTION_SCRIPTS) {
         Some(script_entries(&mut zip)?.len())
+    } else {
+        None
+    };
+    let projects = if manifest.has(SECTION_PROJECTS) {
+        Some(project_entries(&mut zip)?.len())
     } else {
         None
     };
@@ -346,6 +388,7 @@ pub fn read_contents(bytes: Vec<u8>) -> AppResult<BackupContents> {
         settings,
         recordings,
         scripts,
+        projects,
     })
 }
 
@@ -738,7 +781,8 @@ mod tests {
                 SECTION_SERVERS,
                 SECTION_SETTINGS,
                 SECTION_RECORDINGS,
-                SECTION_SCRIPTS
+                SECTION_SCRIPTS,
+                SECTION_PROJECTS
             ]
         );
         // Unknown kind → full backup.
@@ -748,7 +792,8 @@ mod tests {
                 SECTION_SERVERS,
                 SECTION_SETTINGS,
                 SECTION_RECORDINGS,
-                SECTION_SCRIPTS
+                SECTION_SCRIPTS,
+                SECTION_PROJECTS
             ]
         );
     }
@@ -788,5 +833,30 @@ mod tests {
             safe_recording_name("..\\evil.cast").as_deref(),
             Some("evil.cast")
         );
+    }
+
+    #[test]
+    fn a_projects_entry_reduces_to_a_safe_relative_path() {
+        assert_eq!(
+            safe_project_path("projects/web/site.yml").as_deref(),
+            Some("web/site.yml")
+        );
+        assert_eq!(
+            safe_project_path("projects/web/roles/common/tasks/main.yml").as_deref(),
+            Some("web/roles/common/tasks/main.yml")
+        );
+        // A project is a folder: one segment alone is a directory entry or the
+        // prefix itself; traversal and other sections are refused.
+        for bad in [
+            "projects/site.yml",
+            "projects/",
+            "projects",
+            "projects/../x/site.yml",
+            "projects/web/../../etc/passwd",
+            "projects/web/",
+            "scripts/web/site.yml",
+        ] {
+            assert_eq!(safe_project_path(bad), None, "{bad}");
+        }
     }
 }

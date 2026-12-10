@@ -876,22 +876,23 @@
     revealPanel("ai");
   }
 
-  /** "New Ansible project": in the folder the file panel of the tab in focus shows. */
+  /** "New Ansible project" (ADR 0071, 0095): in the library's folder, or the one the file panel of the tab in focus shows. */
   let newProject = $state<{ sid: string; local: boolean; parent: string; where: string } | null>(null);
   function askNewProject() {
     const tab = activeTab;
     const parent = tab ? (dockCwd(tab.sessionId) ?? terminalCwd[tab.sessionId] ?? null) : null;
-    if (!tab || !parent || (tab.kind !== "ssh" && tab.kind !== "local")) {
-      notifyError(t("scenarios.newProject.noSession"), { source: "scenarios" });
-      return;
+    if (tab && parent && (tab.kind === "ssh" || tab.kind === "local")) {
+      const srv = tab.kind === "ssh" ? servers.find((s) => s.id === tab.serverId) : null;
+      newProject = {
+        sid: tab.sessionId,
+        local: tab.kind === "local",
+        parent,
+        where: `${srv?.alias ?? t("scenarios.project.thisComputer")}:${parent}`,
+      };
+    } else {
+      // No tab to make it in: the library takes it (ADR 0095).
+      newProject = { sid: "", local: true, parent: "", where: "" };
     }
-    const srv = tab.kind === "ssh" ? servers.find((s) => s.id === tab.serverId) : null;
-    newProject = {
-      sid: tab.sessionId,
-      local: tab.kind === "local",
-      parent,
-      where: `${srv?.alias ?? t("scenarios.project.thisComputer")}:${parent}`,
-    };
   }
 
   /** "Connect" in the access check: the server's tab, opened the usual way. */
@@ -4579,15 +4580,15 @@
   {@const np = newProject}
   <NewProjectDialog
     open
-    sessionId={np.sid}
-    local={np.local}
-    parent={np.parent}
-    where={np.where}
+    tab={np.parent ? { sessionId: np.sid, local: np.local, parent: np.parent, where: np.where } : null}
     {servers}
     onclose={() => (newProject = null)}
     oncreate={(root) => {
       newProject = null;
-      openProjectIn(np.sid, "ansible", root);
+      // Made in the tab's folder: its view in that tab; in the library: a local
+      // tab, readied like any pinned project of this computer (ADR 0095).
+      if (np.sid) openProjectIn(np.sid, "ansible", root);
+      else void openBookmark({ kind: "ansible", root, serverId: null });
     }}
   />
 {/if}

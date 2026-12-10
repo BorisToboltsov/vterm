@@ -18,8 +18,11 @@
   import { hostEnv } from "../stores/hostenv.svelte";
   import {
     clearRecipeRuns,
+    deleteLibraryProject,
     deleteRecipe,
     hostDone,
+    importProjectIntoLibrary,
+    isLibraryProject,
     library,
     libraryError,
     libraryLoading,
@@ -46,6 +49,7 @@
   import type { OpenMenu } from "../ui/ctxmenu";
   import type { ServerProfile } from "../types";
   import { folderName, isPinned, sanitizeSources, togglePin, type LibraryFolder, type ProjectBookmark } from "./bookmarks";
+  import type { ProjectKind } from "./project";
   import LibraryTree from "./LibraryTree.svelte";
   import RecipeForm, { type RunAsk } from "./RecipeForm.svelte";
   import { freeFileName, playbookFileName, playbookTemplate, recipeFileName, recipeTemplate } from "./recipe";
@@ -351,7 +355,12 @@
     if (done) notifySuccess(t("scenarios.import.done", { count: done }), { source: "scenarios" });
   }
 
-  /** "Add a project folder…": a folder of this computer, pinned when it is a project. */
+  // ── A project added or removed ────────────────────────────────────────────
+  /** "Add a project folder…": a folder of this computer that is a project, waiting on the choice of what to do with it. */
+  let importAsk = $state<{ dir: string; kind: ProjectKind; name: string } | null>(null);
+  let importing = $state(false);
+
+  /** "Add a project folder…": a folder of this computer; a project is asked how it lands (ADR 0095). */
   async function addProject() {
     const dir = await pickRecipeFolder(t("scenarios.addProject.pick"));
     if (!dir) return;
@@ -361,13 +370,58 @@
         notifyError(t("scenarios.addProject.notProject", { dir }), { source: "scenarios" });
         return;
       }
-      const b: ProjectBookmark = { kind, root: dir, serverId: null };
-      if (!isPinned(settings.scenarioProjects, b)) settings.scenarioProjects = togglePin(settings.scenarioProjects, b);
-      pick = { kind: "project", key: projectKey(b) };
-      notifySuccess(t("scenarios.addProject.added", { name: folderName(dir) }), { source: "scenarios" });
-      await loadProjectPlaybooks(openSessionOf);
+      importAsk = { dir, kind, name: folderName(dir) };
     } catch (e) {
       notifyError(t("scenarios.addProject.failed", { error: String(e) }), { source: "scenarios" });
+    }
+  }
+
+  /** The choice made: a copy into the library's folder (ADR 0095), pinned there. */
+  async function importProject() {
+    const a = importAsk;
+    if (!a || importing) return;
+    importing = true;
+    try {
+      const root = await importProjectIntoLibrary(a.dir);
+      const b: ProjectBookmark = { kind: a.kind, root, serverId: null };
+      if (!isPinned(settings.scenarioProjects, b)) settings.scenarioProjects = togglePin(settings.scenarioProjects, b);
+      importAsk = null;
+      pick = { kind: "project", key: projectKey(b) };
+      await loadProjectPlaybooks(openSessionOf);
+    } catch (e) {
+      notifyError(t("scenarios.addProject.importFailed", { error: String(e) }), { source: "scenarios" });
+    } finally {
+      importing = false;
+    }
+  }
+
+  /** The choice made: the folder stays where it is, remembered by its path. */
+  function keepProject() {
+    const a = importAsk;
+    importAsk = null;
+    if (!a) return;
+    const b: ProjectBookmark = { kind: a.kind, root: a.dir, serverId: null };
+    if (!isPinned(settings.scenarioProjects, b)) settings.scenarioProjects = togglePin(settings.scenarioProjects, b);
+    pick = { kind: "project", key: projectKey(b) };
+    notifySuccess(t("scenarios.addProject.added", { name: a.name }), { source: "scenarios" });
+    void loadProjectPlaybooks(openSessionOf);
+  }
+
+  /** A project of the library's folder, asked to be deleted — its files with it. */
+  let deletingProject = $state<ProjectEntry | null>(null);
+
+  async function confirmDeleteProject() {
+    const e = deletingProject;
+    deletingProject = null;
+    if (!e) return;
+    try {
+      await deleteLibraryProject(e.b.root);
+      settings.scenarioProjects = togglePin(settings.scenarioProjects, e.b);
+      const key = projectKey(e.b);
+      if ((pick?.kind === "project" && pick.key === key) || (pick?.kind === "playbook" && pick.parent === key)) pick = null;
+      notifySuccess(t("scenarios.project.deleted", { name: folderName(e.b.root) }), { source: "scenarios" });
+    } catch (err) {
+      notifyError(t("scenarios.project.deleteFailed", { error: String(err) }), { source: "scenarios" });
     }
   }
 
@@ -455,6 +509,7 @@
     <RecipeForm
       {item}
       {entry}
+      internal={entry ? isLibraryProject(entry.b.root) : false}
       playbookFile={pick?.kind === "playbook" ? pick.file : null}
       playbooks={(e) => projectPlaybooks()[projectKey(e.b)]}
       {servers}
@@ -474,6 +529,7 @@
       onopenproject={(b) => onOpenProject(b)}
       onpin={pin}
       onedit={item ? () => onEditRecipe(item.id) : undefined}
+      ondeleteproject={entry && isLibraryProject(entry.b.root) ? () => (deletingProject = entry) : undefined}
       ondelete={item?.origin === "own" ? () => (deleting = item) : undefined}
       onback={wide ? undefined : () => (pick = null)}
       onask={onAsk ? askAi : undefined}
@@ -525,6 +581,7 @@
           {collapsed}
           {query}
           {serverName}
+          internal={isLibraryProject}
           sources={settings.scenarioSources}
           onRemoveSource={removeSource}
           bind:ghost={dragGhost}
@@ -601,6 +658,43 @@
     <span class="mt-1 block text-meta text-muted">{t("scenarios.folder.removeHint")}</span>
   {/if}
 </ConfirmDialog>
+
+<ConfirmDialog
+  open={deletingProject !== null}
+  title={t("scenarios.project.deleteFromLibrary")}
+  confirmLabel={t("scenarios.project.deleteFromLibrary")}
+  danger
+  onconfirm={() => void confirmDeleteProject()}
+  oncancel={() => (deletingProject = null)}
+>
+  {#if deletingProject}
+    <span class="block">{t("scenarios.project.deleteConfirmBody", { root: deletingProject.b.root })}</span>
+    <span class="mt-1 block text-meta text-muted">{t("scenarios.project.deleteConfirmHint")}</span>
+  {/if}
+</ConfirmDialog>
+
+<Modal open={importAsk !== null} title={t("scenarios.addProject.importTitle")} width="w-[30rem]" showClose onclose={() => (importAsk = null)}>
+  {#if importAsk}
+    <p class="break-all font-mono text-meta text-muted" data-testid="import-project-dir">{importAsk.dir}</p>
+    <p class="mt-2 text-xs text-text">{t("scenarios.addProject.importBody")}</p>
+    <p class="mt-1 text-meta text-muted">{t("scenarios.addProject.importHint")}</p>
+    <div class="mt-3 flex justify-end gap-2">
+      <button type="button" class="rounded border border-edge px-3 py-1 text-xs text-text" onclick={() => (importAsk = null)}>{t("common.cancel")}</button>
+      <button type="button" class="rounded border border-edge px-3 py-1 text-xs text-text hover:border-accent" data-testid="addproject-keep" onclick={keepProject}>
+        {t("scenarios.addProject.keepRef")}
+      </button>
+      <button
+        type="button"
+        class="rounded bg-accent px-3 py-1 text-xs text-panel disabled:opacity-50"
+        disabled={importing}
+        data-testid="addproject-import"
+        onclick={() => void importProject()}
+      >
+        {importing ? t("scenarios.addProject.importing") : t("scenarios.addProject.importCopy")}
+      </button>
+    </div>
+  {/if}
+</Modal>
 
 <Modal open={folderAsk !== null} title={folderAsk?.mode === "rename" ? t("tree.renameFolder") : t("scenarios.folder.new")} width="w-80" showClose onclose={() => (folderAsk = null)}>
   <form
