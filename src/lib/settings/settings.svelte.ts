@@ -63,10 +63,17 @@ import {
   sanitizeBookmarks,
   sanitizeFolders,
   sanitizeMembers,
+  sanitizeQuickRecipes,
+  sanitizeScenarioElevation,
+  sanitizeScenarioTargets,
+  sanitizeScenarioValues,
+  sanitizeSchedules,
   sanitizeSeeded,
   sanitizeSources,
   type LibraryFolder,
   type ProjectBookmark,
+  type RunAs,
+  type ScenarioSchedule,
   type SeedState,
 } from "../scenarios/bookmarks";
 import { defaultAiSettings, sanitizeAiSettings, type AiSettings } from "../ai/ai";
@@ -312,6 +319,18 @@ export interface Settings {
   scenarioProjects: ProjectBookmark[];
   scenarioFolders: LibraryFolder[];
   scenarioMembers: Record<string, string>;
+  // What a run is remembered by (ADR 0093): the last values (a secret never),
+  // servers and «Run as» of each recipe — the card opens with them.
+  scenarioValues: Record<string, Record<string, string>>;
+  scenarioTargets: Record<string, string[]>;
+  scenarioElevation: Record<string, RunAs>;
+  // The quick scenarios of a row of the server tree (ADR 0093): `server:<id>` or
+  // `folder:<path>` → recipe ids. Choosing one opens it with the row's servers;
+  // nothing runs.
+  quickRecipes: Record<string, string[]>;
+  // Recipes by cron (ADR 0094): run while vterm is open, in the main window
+  // alone; a missed minute is not caught up.
+  scenarioSchedules: ScenarioSchedule[];
   // The shipped recipes and playbooks written into "Mine" (ADR 0072): by file,
   // the fingerprint of the text written and its language — a file still so is
   // written anew by a later build, a changed or deleted one never. Read
@@ -506,6 +525,11 @@ const DEFAULTS: Settings = {
   scenarioProjects: [],
   scenarioFolders: [],
   scenarioMembers: {},
+  scenarioValues: {},
+  scenarioTargets: {},
+  scenarioElevation: {},
+  quickRecipes: {},
+  scenarioSchedules: [],
   scenarioSeeded: {},
   playbookNode: null,
   hiddenPanels: [],
@@ -686,6 +710,11 @@ function load(): Settings {
       scenarioProjects: sanitizeBookmarks(raw.scenarioProjects),
       scenarioFolders,
       scenarioMembers: sanitizeMembers(raw.scenarioMembers, scenarioFolders),
+      scenarioValues: sanitizeScenarioValues(raw.scenarioValues),
+      scenarioTargets: sanitizeScenarioTargets(raw.scenarioTargets),
+      scenarioElevation: sanitizeScenarioElevation(raw.scenarioElevation),
+      quickRecipes: sanitizeQuickRecipes(raw.quickRecipes),
+      scenarioSchedules: sanitizeSchedules(raw.scenarioSchedules),
       scenarioSeeded: sanitizeSeeded(raw.scenarioSeeded),
       playbookNode: typeof raw.playbookNode === "string" && raw.playbookNode ? raw.playbookNode : null,
       hiddenPanels: sanitizeHiddenPanels(raw.hiddenPanels),
@@ -720,6 +749,11 @@ function load(): Settings {
       scenarioProjects: [],
       scenarioFolders: [],
       scenarioMembers: {},
+      scenarioValues: {},
+      scenarioTargets: {},
+      scenarioElevation: {},
+      quickRecipes: {},
+      scenarioSchedules: [],
       scenarioSeeded: {},
       hiddenPanels: [],
       topbar: [...DEFAULT_TOPBAR],
@@ -783,6 +817,11 @@ export function resetSettings(): void {
     scenarioProjects: [],
     scenarioFolders: [],
     scenarioMembers: {},
+    scenarioValues: {},
+    scenarioTargets: {},
+    scenarioElevation: {},
+    quickRecipes: {},
+    scenarioSchedules: [],
     // The files in «Mine» outlive a reset — so does what the app knows of them:
     // a shipped recipe the user deleted does not come back.
     scenarioSeeded: { ...settings.scenarioSeeded },
@@ -820,6 +859,11 @@ export function applyImportedSettings(raw: unknown): void {
     scenarioProjects: [],
     scenarioFolders: [],
     scenarioMembers: {},
+    scenarioValues: {},
+    scenarioTargets: {},
+    scenarioElevation: {},
+    quickRecipes: {},
+    scenarioSchedules: [],
     scenarioSeeded: {},
     hiddenPanels: [],
     topbar: [...DEFAULT_TOPBAR],
@@ -845,6 +889,11 @@ export function applyImportedSettings(raw: unknown): void {
     "scenarioProjects",
     "scenarioFolders",
     "scenarioMembers",
+    "scenarioValues",
+    "scenarioTargets",
+    "scenarioElevation",
+    "quickRecipes",
+    "scenarioSchedules",
     "scenarioSeeded",
     "hiddenPanels",
     "topbar",
@@ -881,6 +930,11 @@ export function applyImportedSettings(raw: unknown): void {
   next.scenarioProjects = sanitizeBookmarks(r.scenarioProjects);
   next.scenarioFolders = sanitizeFolders(r.scenarioFolders);
   next.scenarioMembers = sanitizeMembers(r.scenarioMembers, next.scenarioFolders);
+  next.scenarioValues = sanitizeScenarioValues(r.scenarioValues);
+  next.scenarioTargets = sanitizeScenarioTargets(r.scenarioTargets);
+  next.scenarioElevation = sanitizeScenarioElevation(r.scenarioElevation);
+  next.quickRecipes = sanitizeQuickRecipes(r.quickRecipes);
+  next.scenarioSchedules = sanitizeSchedules(r.scenarioSchedules);
   next.scenarioSeeded = sanitizeSeeded(r.scenarioSeeded);
   next.playbookNode = typeof next.playbookNode === "string" && next.playbookNode ? next.playbookNode : null;
   next.topbar = sanitizeTopbar(r.topbar, knownBuiltins(r.topbarKnown));

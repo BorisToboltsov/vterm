@@ -22,6 +22,7 @@
   import { tooltip } from "../actions/tooltip";
   import { isProdServer } from "../ai/aiexec";
   import { t } from "../i18n";
+  import { settings } from "../settings/settings.svelte";
   import { recipeRuns, type EnsureSession, type RecipeRunRecord, type RunHost } from "../stores/scenarios.svelte";
   import type { ServerProfile } from "../types";
   import Icon from "../ui/Icon.svelte";
@@ -49,11 +50,14 @@
     windows,
     onnode,
     onrun,
+    onschedule = undefined,
+    preset = null,
     onrunplaybook,
     onrunprojectplaybook,
     onopenproject,
     onpin,
     onedit,
+    oneditheader,
     ondelete,
     ondeleteproject = undefined,
     onback,
@@ -80,12 +84,18 @@
     windows: boolean;
     onnode: (node: string | null) => void;
     onrun: (ask: RunAsk) => void;
+    /** The recipe's schedule (ADR 0094): the dialog is the panel's — a popup cannot stand in here; it gets what the card holds now. */
+    onschedule?: (ask: RunAsk) => void;
+    /** Servers picked from outside — «Repeat», a quick scenario, ⌘K (ADR 0093); `seq` grows with every ask. */
+    preset?: { seq: number; servers: string[] } | null;
     onrunplaybook: (action: "check" | "run") => void;
     onrunprojectplaybook: (b: ProjectEntry["b"], file: string) => void;
     onopenproject: (b: ProjectEntry["b"]) => void;
     onpin: (e: ProjectEntry) => void;
     /** Open the file in the editor. */
     onedit?: () => void;
+    /** Edit the description: the header form for «Mine», the editor for a source (ADR 0092). */
+    oneditheader?: () => void;
     /** Delete it (the app's own folder only). */
     ondelete?: () => void;
     /** Delete the project of the library's folder — its files with it (ADR 0095). */
@@ -116,18 +126,31 @@
   let picked = $state<string[]>([]);
   let connecting = $state(false);
   let connectError = $state("");
-  // A new item starts from its defaults; the servers picked stay.
+  // A new item starts from what the last run of it was asked with — the values
+  // (a secret never is), the servers, «Run as» (ADR 0093) — over its defaults.
   let seen = "";
   $effect.pre(() => {
     const id = item?.id ?? "";
     if (id === seen) return;
     seen = id;
-    values = Object.fromEntries((item?.kind === "recipe" ? item.meta?.params : undefined)?.map((p) => [p.name, p.default]) ?? []);
-    elevation = item?.kind === "recipe" && item.meta?.sudo ? "sudo" : "user";
+    const meta = item?.kind === "recipe" ? item.meta : null;
+    const last = meta ? settings.scenarioValues[id] ?? {} : {};
+    values = Object.fromEntries(
+      (meta?.params ?? []).map((p) => [p.name, last[p.name] !== undefined && last[p.name] !== "" ? last[p.name] : p.default]),
+    );
+    elevation = meta ? settings.scenarioElevation[id] ?? (meta.sudo ? "sudo" : "user") : "user";
+    picked = item ? [...(settings.scenarioTargets[id] ?? [])] : [];
     mode = item?.kind === "recipe" && item.meta?.check ? "check" : "apply";
     password = "";
     problem = "";
     tab = "run";
+  });
+  // An ask from outside — «Repeat», a quick scenario, ⌘K — picks the servers once.
+  let presetSeen = 0;
+  $effect.pre(() => {
+    if (!preset || preset.seq === presetSeen) return;
+    presetSeen = preset.seq;
+    picked = [...preset.servers];
   });
 
   const last = $derived(item ? (recipeRuns().find((r) => r.recipeId === item.id) ?? null) : null);
@@ -138,7 +161,7 @@
     const bad = valuesProblem(meta, values);
     if (bad) {
       const p = meta.params.find((x) => x.name === bad.param)!;
-      problem = t(bad.why === "required" ? "scenarios.recipe.required" : "scenarios.recipe.newline", { name: p.label });
+      problem = t(bad.why === "required" ? "scenarios.recipe.required" : bad.why === "choice" ? "scenarios.recipe.choice" : "scenarios.recipe.newline", { name: p.label });
       return;
     }
     if (picked.length === 0) {
@@ -240,7 +263,19 @@
       <pre class="py-1.5 font-mono text-meta leading-relaxed" data-testid="recipe-code">{#each lines as l, i (i)}<span class="flex"><span class="w-8 shrink-0 select-none pr-2 text-right text-muted/60">{i + 1}</span><span class="whitespace-pre {/^\s*#/.test(l) ? 'text-muted' : 'text-text'}">{l}</span></span>{/each}</pre>
     </div>
   {:else if item?.kind === "recipe" && !meta}
-    <p class="p-3 text-xs text-warn">{t("scenarios.recipe.noHeader", { error: item.error ?? "" })}</p>
+    <div class="p-3">
+      <p class="text-xs text-warn">{t("scenarios.recipe.noHeader", { error: item.error ?? "" })}</p>
+      {#if oneditheader}
+        <button
+          type="button"
+          class="mt-2 flex items-center gap-1 rounded border border-edge px-2.5 py-1 text-xs text-text hover:border-accent"
+          data-testid="add-header"
+          onclick={oneditheader}
+        >
+          <Icon name="pencil" size={12} />{item.origin === "own" ? t("scenarios.header.add") : t("scenarios.recipe.edit")}
+        </button>
+      {/if}
+    </div>
   {:else if item?.kind === "playbook" && !book}
     <p class="p-3 text-xs text-warn">{t("scenarios.playbook.unreadable", { error: item.error ?? "" })}</p>
   {:else if item}
@@ -266,6 +301,18 @@
         >
           <Icon name="play" size={12} />{mode === "check" ? t("scenarios.recipe.checkOn", { count: picked.length }) : t("scenarios.recipe.run", { count: picked.length })}
         </button>
+        {#if onschedule}
+          <button
+            type="button"
+            class="flex shrink-0 items-center gap-1 rounded border border-edge px-2 py-1 text-xs text-muted hover:border-accent hover:text-text"
+            aria-label={t("scenarios.schedule.title")}
+            use:tooltip={t("scenarios.schedule.title")}
+            data-testid="recipe-schedule"
+            onclick={() => onschedule({ values: { ...values }, serverIds: [...picked], mode, elevation, password: null })}
+          >
+            <Icon name="clock" size={12} />
+          </button>
+        {/if}
       {:else}
         {@render segmented(["check", "apply"], [t("scenarios.ansible.check"), t("scenarios.ansible.apply")], mode, (v) => (mode = v as RecipeMode))}
         <label class="flex items-center gap-1.5 text-meta text-muted">
@@ -301,9 +348,24 @@
     <div class="min-h-0 flex-1 overflow-y-auto @container">
       <div class="grid gap-x-5 gap-y-3 p-3 @min-[36rem]:grid-cols-[minmax(0,17rem)_1fr]">
         <div class="space-y-3">
-          {#if item.kind === "recipe" && meta?.params.length}
+          {#if item.kind === "recipe" && meta}
             <section>
-              <h3 class="mb-1 text-meta text-muted">{t("scenarios.recipe.params")}</h3>
+              <h3 class="mb-1 flex items-center gap-1.5 text-meta text-muted">
+                {t("scenarios.recipe.params")}
+                {#if oneditheader}
+                  <button
+                    type="button"
+                    class="rounded p-0.5 text-muted hover:bg-edge hover:text-text"
+                    aria-label={item.origin === "own" ? t("scenarios.header.edit") : t("scenarios.recipe.edit")}
+                    use:tooltip={item.origin === "own" ? t("scenarios.header.edit") : t("scenarios.header.sourceHint")}
+                    data-testid="edit-params"
+                    onclick={oneditheader}
+                  >
+                    <Icon name="pencil" size={11} />
+                  </button>
+                {/if}
+              </h3>
+              {#if meta.params.length}
               <div class="grid grid-cols-[minmax(0,9rem)_1fr] items-center gap-x-2 gap-y-1">
                 {#each meta.params as p (p.name)}
                   <label for="rp-{p.name}" class="truncate text-xs text-text" use:tooltip={p.name}>{p.label}{p.required ? " *" : ""}</label>
@@ -311,11 +373,17 @@
                     <input id="rp-{p.name}" type="checkbox" class="accent-accent justify-self-start" checked={values[p.name] === "true"} onchange={(e) => (values[p.name] = String((e.currentTarget as HTMLInputElement).checked))} />
                   {:else if p.type === "secret"}
                     <PasswordInput bind:value={values[p.name]} placeholder={p.hint} inputClass="w-full rounded border border-edge bg-panel px-2 py-0.5 font-mono text-xs text-text outline-none focus:border-accent" />
+                  {:else if p.type === "choice"}
+                    <select id="rp-{p.name}" class="w-full rounded border border-edge bg-panel px-2 py-0.5 font-mono text-xs text-text outline-none focus:border-accent" bind:value={values[p.name]} onchange={() => (problem = "")}>
+                      {#if !p.options.includes(values[p.name] ?? "")}<option value=""></option>{/if}
+                      {#each p.options as o (o)}<option value={o}>{o}</option>{/each}
+                    </select>
                   {:else}
                     <input id="rp-{p.name}" class="w-full rounded border border-edge bg-panel px-2 py-0.5 font-mono text-xs text-text outline-none focus:border-accent" placeholder={p.hint} bind:value={values[p.name]} oninput={() => (problem = "")} />
                   {/if}
                 {/each}
               </div>
+              {/if}
             </section>
           {:else if item.kind === "playbook" && book}
             <section>

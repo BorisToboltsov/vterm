@@ -66,6 +66,41 @@ export function recipeDelete(path: string): Promise<void> {
   return call<void>("recipe_delete", { path });
 }
 
+// ── The history of recipe runs (ADR 0093) ─────────────────────────────────────
+
+/** One host of a run the history keeps (mirror of `scenarios::RunHostRecord`): how it ended, told by one line — its output is never written. */
+export interface RunHostRecord {
+  serverId: string;
+  alias: string;
+  prod: boolean;
+  state: string;
+  summary: string;
+  exit: number | null;
+}
+
+/** One run of the history (mirror of `scenarios::RunRecord`): what ran, where, when and how it ended — the values of the parameters are not kept. */
+export interface RunRecord {
+  id: string;
+  recipeId: string;
+  name: string;
+  mode: "check" | "apply";
+  startedAt: number;
+  endedAt: number;
+  /** `manual`, or `schedule` (ADR 0094). */
+  origin: "manual" | "schedule";
+  hosts: RunHostRecord[];
+}
+
+/** Read the run history of the launches before; a file that does not parse is quarantined, not shown as empty. */
+export function scenarioRunsLoad(): Promise<RunRecord[]> {
+  return call<RunRecord[]>("scenario_runs_load");
+}
+
+/** Write the run history whole; empty, its file is taken off the disk. */
+export function scenarioRunsSave(runs: RunRecord[]): Promise<void> {
+  return call<void>("scenario_runs_save", { runs });
+}
+
 /** What copying a project into the library did (mirror of `scenarios::ProjectImport`). */
 export interface ProjectImport {
   /** The folder the copy landed in, under the library's projects folder. */

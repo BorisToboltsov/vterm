@@ -173,6 +173,12 @@ export const DIAG_CODES = [
   "fwd-stop",
   "fwd-bind-failed",
   "fwd-server-refused",
+  // A recipe's description was written, or could not be (ADR 0092).
+  "recipe-header",
+  // The run history file could not be written (ADR 0093).
+  "runs-history",
+  // A scheduled run was skipped, its reason re-checked (ADR 0094).
+  "schedule-skipped",
 ] as const;
 
 export type DiagCode = (typeof DIAG_CODES)[number];

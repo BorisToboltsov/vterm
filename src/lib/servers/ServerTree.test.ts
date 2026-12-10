@@ -58,6 +58,44 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+describe("ServerTree — quick scenarios of a row (ADR 0093)", () => {
+  it("the row's menu offers the recipes set up for it, and «Set up…»; choosing one hands over the row's servers — a folder's, its subtree", async () => {
+    const onpick = vi.fn();
+    const onsetup = vi.fn();
+    const quickRecipes: Record<string, string[]> = { "server:s1": ["r1", "gone"], "folder:Prod": ["r2"] };
+    const quick = {
+      recipesOf: (key: string) => quickRecipes[key] ?? [],
+      nameOf: (id: string) => ({ r1: "Restart nginx", r2: "Backup" })[id] ?? null,
+      onpick,
+      onsetup,
+    };
+    render(ServerTree, {
+      ...baseProps(),
+      servers: [srv({ id: "s1", alias: "web" }), srv({ id: "s2", alias: "db", group: "Prod" }), srv({ id: "s3", alias: "cache", group: "Prod/EU" })],
+      folders: ["Prod", "Prod/EU"],
+      quick,
+    });
+    const web = () => screen.getAllByTestId("server-row").find((r) => r.getAttribute("data-server-alias") === "web")!;
+    await fireEvent.contextMenu(web());
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Quick scenarios" }));
+    // A recipe no longer in the library is not offered by a dead name.
+    expect(screen.getAllByRole("menuitem", { name: "Restart nginx" })).toHaveLength(1);
+    expect(screen.queryByRole("menuitem", { name: "gone" })).toBeNull();
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Restart nginx" }));
+    expect(onpick).toHaveBeenCalledWith("r1", ["s1"]);
+    // «Set up…» hands the same row over.
+    await fireEvent.contextMenu(web());
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Quick scenarios" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Set up…" }));
+    expect(onsetup).toHaveBeenCalledWith("server:s1", ["s1"]);
+    // A folder's quick scenario takes every server of its subtree.
+    await fireEvent.contextMenu(screen.getAllByTestId("folder-row").find((r) => r.getAttribute("data-folder-path") === "Prod")!);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Quick scenarios" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Backup" }));
+    expect(onpick).toHaveBeenLastCalledWith("r2", ["s2", "s3"]);
+  });
+});
+
 describe("ServerTree — background context menu", () => {
   it("creates a server at the root even when a folder was selected", async () => {
     const onSelectFolder = vi.fn();

@@ -173,3 +173,112 @@ export function sanitizeSeeded(v: unknown): SeedState {
   }
   return out;
 }
+
+// ── What a run is remembered by (ADR 0093) ───────────────────────────────────
+
+/** The most recipes whose last ask is kept, the most parameters each, and the longest a remembered value. */
+export const MAX_LAST_RECIPES = 200;
+export const MAX_LAST_PARAMS = 40;
+export const MAX_LAST_VALUE = 512;
+
+const recordOf = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+
+/** The last values of each recipe as stored: plain strings within their size. A secret is never among them — it is not written, not stripped here. */
+export function sanitizeScenarioValues(v: unknown): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  for (const [rid, params] of Object.entries(recordOf(v)).slice(0, MAX_LAST_RECIPES)) {
+    if (!rid || rid.length > 1024) continue;
+    const inner: Record<string, string> = {};
+    for (const [name, value] of Object.entries(recordOf(params)).slice(0, MAX_LAST_PARAMS)) {
+      if (typeof value !== "string" || value.length > MAX_LAST_VALUE) continue;
+      inner[name] = value;
+    }
+    out[rid] = inner;
+  }
+  return out;
+}
+
+/** The last servers of each recipe as stored: id lists within their count. */
+export function sanitizeScenarioTargets(v: unknown): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [rid, ids] of Object.entries(recordOf(v)).slice(0, MAX_LAST_RECIPES)) {
+    if (!rid || rid.length > 1024 || !Array.isArray(ids)) continue;
+    out[rid] = ids.filter((x): x is string => typeof x === "string" && x !== "").slice(0, 100);
+  }
+  return out;
+}
+
+/** Who a recipe ran as the last time: the login, or sudo (a password is nobody's to remember). */
+export type RunAs = "user" | "sudo";
+
+/** The last «Run as» of each recipe as stored. */
+export function sanitizeScenarioElevation(v: unknown): Record<string, RunAs> {
+  const out: Record<string, RunAs> = {};
+  for (const [rid, value] of Object.entries(recordOf(v)).slice(0, MAX_LAST_RECIPES)) {
+    if (!rid || rid.length > 1024) continue;
+    if (value === "user" || value === "sudo") out[rid] = value;
+  }
+  return out;
+}
+
+// ── Quick scenarios (ADR 0093) ────────────────────────────────────────────────
+
+/** The most quick scenarios one row holds. */
+export const MAX_QUICK_RECIPES = 10;
+
+/** The quick scenarios of a row of the server tree (`server:<id>` or `folder:<path>`) as stored: recipe ids. */
+export function sanitizeQuickRecipes(v: unknown): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [key, ids] of Object.entries(recordOf(v)).slice(0, 200)) {
+    if (!key || key.length > 1024 || !Array.isArray(ids)) continue;
+    const list = ids.filter((x): x is string => typeof x === "string" && x !== "").slice(0, MAX_QUICK_RECIPES);
+    if (list.length) out[key] = list;
+  }
+  return out;
+}
+
+// ── Schedules (ADR 0094) ──────────────────────────────────────────────────────
+
+/** A recipe's schedule: when it runs, where and as whom — never a value of a parameter, secret or not. */
+export interface ScenarioSchedule {
+  id: string;
+  /** The recipe's file path in the library. */
+  recipeId: string;
+  /** Five fields, or a `@macro`. */
+  cron: string;
+  mode: "check" | "apply";
+  /** The login, or sudo — a sudo password cannot be asked for (ADR 0094). */
+  elevation: RunAs;
+  servers: string[];
+  enabled: boolean;
+  /** Why it was switched off at its tick: re-checked before every run. */
+  offWhy: string | null;
+}
+
+/** The most schedules. */
+export const MAX_SCHEDULES = 50;
+
+/** The schedules as stored: whole records, each field within its size. */
+export function sanitizeSchedules(v: unknown): ScenarioSchedule[] {
+  if (!Array.isArray(v)) return [];
+  const out: ScenarioSchedule[] = [];
+  for (const x of v) {
+    const o = recordOf(x);
+    const id = typeof o.id === "string" ? o.id : "";
+    const recipeId = typeof o.recipeId === "string" ? o.recipeId : "";
+    const cron = typeof o.cron === "string" ? o.cron.slice(0, 100) : "";
+    if (!FOLDER_ID.test(id) || !recipeId || !cron) continue;
+    out.push({
+      id,
+      recipeId,
+      cron,
+      mode: o.mode === "check" ? "check" : "apply",
+      elevation: o.elevation === "sudo" ? "sudo" : "user",
+      servers: Array.isArray(o.servers) ? o.servers.filter((s): s is string => typeof s === "string" && s !== "").slice(0, 100) : [],
+      enabled: o.enabled === true,
+      offWhy: typeof o.offWhy === "string" && o.offWhy ? o.offWhy.slice(0, 200) : null,
+    });
+    if (out.length >= MAX_SCHEDULES) break;
+  }
+  return out;
+}

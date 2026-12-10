@@ -180,6 +180,15 @@ where
     }
 }
 
+/// The tests' read of a store file at a path of their choosing.
+#[cfg(test)]
+pub(crate) fn read_store_for_test<T>(path: &Path) -> T
+where
+    T: Default + serde::de::DeserializeOwned,
+{
+    read_store(path)
+}
+
 /// Load saved profiles. Returns an empty list if the file is missing; a corrupt
 /// file is quarantined first (see `read_store`).
 pub fn load_servers() -> Vec<ServerProfile> {
@@ -324,6 +333,37 @@ pub fn save_journal(entries: &[crate::journal::Entry]) -> AppResult<()> {
 /// Take the journal off the disk: the user does not keep it across launches.
 pub fn remove_journal() {
     if let Some(path) = journal_path() {
+        fs::remove_file(path).log_debug("storage", "a settings file was not removed");
+    }
+}
+
+// ── The history of recipe runs (ADR 0093) ─────────────────────────────────
+//
+// What ran, where, when and how it ended — the output and the values of the
+// parameters are never kept. A store file like the journal: rewritten whole,
+// atomically, quarantined when it does not parse; cleared, its file is gone.
+
+fn scenario_runs_path() -> Option<PathBuf> {
+    config_file("scenario-runs.json")
+}
+
+/// The run history of the launches before; empty on the first one.
+pub fn load_scenario_runs() -> Vec<crate::scenarios::RunRecord> {
+    let Some(path) = scenario_runs_path() else {
+        return Vec::new();
+    };
+    read_store(&path)
+}
+
+/// Write the run history's bytes whole and atomically.
+pub fn write_scenario_runs(bytes: &[u8]) -> AppResult<()> {
+    let path = scenario_runs_path().ok_or("could not resolve config directory")?;
+    write_atomic(&path, bytes)
+}
+
+/// Take the run history off the disk: the user cleared it.
+pub fn remove_scenario_runs() {
+    if let Some(path) = scenario_runs_path() {
         fs::remove_file(path).log_debug("storage", "a settings file was not removed");
     }
 }

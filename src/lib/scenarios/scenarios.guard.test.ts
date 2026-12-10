@@ -12,10 +12,12 @@
 //  5. The sudo password of a recipe run reaches only `recipeRun`: no event, no
 //     message, no setting carries it.
 //  6. A file of «Mine» is written over only where the seeding plan allows it —
-//     a shipped file the app wrote and nobody changed (`seedPlan`, ADR 0072):
-//     `recipeSave` with `replace` is called by the store's save, which the
-//     panel and the page never ask to replace, and by `writeShipped`, which
-//     writes only a plan of `seedPlan` or `restorePlan`.
+//     a shipped file the app wrote and nobody changed (`seedPlan`, ADR 0072) —
+//     or where the description form rewrites the header alone (`saveRecipeHeader`
+//     → `withHeader`, ADR 0092): `recipeSave` with `replace` is called by the
+//     store's save, which the panel and the page never ask to replace, by
+//     `writeShipped`, which writes only a plan of `seedPlan` or `restorePlan`,
+//     and by `saveRecipeHeader`, which writes only «Mine»'s own header.
 //
 // Every check is a function over source text with comments removed, and shows
 // on a mutated copy that it catches the violation it exists for.
@@ -135,9 +137,18 @@ export function overwriteViolations(store: string, callers: Record<string, strin
   const out: string[] = [];
   for (const args of callArgs(c, "recipeSave")) {
     const call = args.join(", ");
-    if (call !== "name, text, replace" && call !== "w.file, w.text, w.replace") out.push(`recipeSave(${call}) outside the save and the seeding`);
+    if (call !== "name, text, replace" && call !== "w.file, w.text, w.replace" && call !== "item.file, header, true") {
+      out.push(`recipeSave(${call}) outside the save, the seeding and the description form`);
+    }
   }
   if (!/await recipeSave\(name, text, replace\)/.test(fnBody(c, "saveRecipe"))) out.push("the save does not pass on its caller's replace");
+  // The description form (ADR 0092): the one write over a file of «Mine»
+  // besides the seeding — its text is withHeader's and its file is «Mine»'s,
+  // checked before anything is written.
+  const headerBody = fnBody(c, "saveRecipeHeader");
+  if (!/const header = withHeader\(item\.text, meta\)/.test(headerBody)) out.push("the description form does not write withHeader's text");
+  const originAt = headerBody.indexOf('item.origin !== "own"');
+  if (originAt < 0 || originAt > headerBody.indexOf("recipeSave(")) out.push("the description form writes before it knows the file is «Mine»'s");
   for (const args of callArgs(c, "writeShipped")) {
     if (args.length !== 1 || !(args[0] === "plan" || args[0].startsWith("restorePlan("))) out.push(`writeShipped(${args.join(", ")}) is not a plan of the seeding`);
   }
@@ -245,17 +256,24 @@ describe("scenarios guard — catches what it exists for", () => {
     ).toContain("the password rides the run itself");
   });
 
-  it("a save that replaces, a write of the build's text by hand", () => {
+  it("a save that replaces, a write of the build's text by hand, a description form off its rails", () => {
     const panel = read(PANEL);
     expect(overwriteViolations(store, { [PANEL]: mutate(panel, "await saveRecipe(file, r.text);", "await saveRecipe(file, r.text, true);") })).toEqual([
       `${PANEL} asks a save to replace: saveRecipe(file, r.text, true)`,
     ]);
     expect(overwriteViolations(`${store}\nconst x = () => recipeSave("install-docker.sh", shipped, true);`, {})).toContain(
-      'recipeSave("install-docker.sh", shipped, true) outside the save and the seeding',
+      'recipeSave("install-docker.sh", shipped, true) outside the save, the seeding and the description form',
     );
     expect(overwriteViolations(mutate(store, "const written = await writeShipped(plan);", "const written = await writeShipped({ writes: all, seeded: {} });"), {})).toContain(
       "writeShipped({ writes: all, seeded: {} }) is not a plan of the seeding",
     );
     expect(overwriteViolations(mutate(store, "const plan = seedPlan(", "const plan = everything("), {})).toContain("the seeding plan is not seedPlan's");
+    // The description form writes a text of its own making, or one it did not check was «Mine»'s.
+    expect(overwriteViolations(mutate(store, "const header = withHeader(item.text, meta);", 'const header = `${meta.name}\\n${item.text}`;'), {})).toContain(
+      "the description form does not write withHeader's text",
+    );
+    expect(overwriteViolations(store.replace('  if (item.origin !== "own") throw new Error("not a recipe of Mine");\n', ""), {})).toContain(
+      "the description form writes before it knows the file is «Mine»'s",
+    );
   });
 });

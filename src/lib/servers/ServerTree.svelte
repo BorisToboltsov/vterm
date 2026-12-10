@@ -14,6 +14,7 @@
     groupOf,
     nameOf,
     rowBadges,
+    serversInSubtree,
     type TreeRow,
   } from "./tree";
   import { dropTargetAt, holdSelection, passedThreshold } from "../actions/drag";
@@ -51,6 +52,7 @@
     onDeleteFolder,
     onMoveServer,
     onMoveFolder,
+    quick = undefined,
   }: {
     servers: ServerProfile[];
     folders: string[];
@@ -73,6 +75,15 @@
     onDeleteFolder: (path: string) => void;
     onMoveServer: (id: string, group: string | null) => void;
     onMoveFolder: (path: string, parent: string | null) => void;
+    /** "Quick scenarios" of a row (ADR 0093): the recipes set up for it, opened
+     * with the row's servers — never run — and the way to set them up. The data
+     * and the dialog are the page's. */
+    quick?: {
+      recipesOf: (key: string) => string[];
+      nameOf: (recipeId: string) => string | null;
+      onpick: (recipeId: string, serverIds: string[]) => void;
+      onsetup: (key: string, serverIds: string[]) => void;
+    };
   } = $props();
 
   let serverSearch = $state("");
@@ -119,6 +130,20 @@
       { icon: "close", label: t("list.clear"), disabled: !serverSearch, onSelect: () => (serverSearch = "") },
     ] }];
   }
+  /** «Quick scenarios»: the row's recipes by name, and the way to set them up (ADR 0093). */
+  function quickItems(key: string, serverIds: string[]): MenuItem[] {
+    if (!quick) return [];
+    const names = quick
+      .recipesOf(key)
+      .map((id) => ({ id, name: quick.nameOf(id) }))
+      .filter((x): x is { id: string; name: string } => x.name !== null);
+    return [
+      ...names.map((x) => ({ icon: "script" as const, label: x.name, onSelect: () => quick!.onpick(x.id, serverIds) })),
+      ...(names.length ? [{ kind: "separator" as const }] : []),
+      { icon: "settings" as const, label: t("scenarios.quick.setup"), onSelect: () => quick!.onsetup(key, serverIds) },
+    ];
+  }
+
   function openEmptyMenu(e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();
@@ -192,6 +217,9 @@
           label: t("tree.deleteServer"),
           onSelect: () => onDeleteServer(server),
         },
+        ...(quick
+          ? [{ kind: "separator" as const }, { kind: "submenu" as const, key: "quick", icon: "play" as const, label: t("scenarios.quick.title"), items: quickItems(`server:${server.id}`, [server.id]) }]
+          : []),
         { kind: "separator" },
         ...searchItems(),
       ],
@@ -223,6 +251,9 @@
           label: t("tree.deleteFolder"),
           onSelect: () => onDeleteFolder(path),
         },
+        ...(quick
+          ? [{ kind: "separator" as const }, { kind: "submenu" as const, key: "quick", icon: "play" as const, label: t("scenarios.quick.title"), items: quickItems(`folder:${path}`, serversInSubtree(servers, path).map((s) => s.id)) }]
+          : []),
         { kind: "separator" },
         ...searchItems(),
       ],
