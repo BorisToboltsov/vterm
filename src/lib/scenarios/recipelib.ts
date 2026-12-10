@@ -245,7 +245,8 @@ function localizeRecipe(stem: string, text: string, tr: Translate): string {
       if (!map) return line;
       if ("label" in map) map.label = said(tr, key(name), map.label);
       if ("hint" in map) map.hint = said(tr, key(`${name}.hint`), map.hint);
-      const parts = Object.entries(map).map(([k, v]) => `${k}: ${headerValue(v)}`);
+      // `options` is a list literal as it came — quoting it would fold it into one option.
+      const parts = Object.entries(map).map(([k, v]) => (k === "options" ? `${k}: ${v}` : `${k}: ${headerValue(v)}`));
       return `${lead}${name}: { ${parts.join(", ")} }`;
     })
     .join("\n");

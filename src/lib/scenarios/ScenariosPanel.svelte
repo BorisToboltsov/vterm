@@ -13,7 +13,7 @@
   import { tooltip } from "../actions/tooltip";
   import { pickRecipeFiles, pickRecipeFolder, readLocalText } from "../api";
   import { isProdServer } from "../ai/aiexec";
-  import { t } from "../i18n";
+  import { t, type MessageKey } from "../i18n";
   import { settings } from "../settings/settings.svelte";
   import { hostEnv } from "../stores/hostenv.svelte";
   import {
@@ -28,11 +28,15 @@
     libraryLoading,
     loadLibrary,
     loadProjectPlaybooks,
+    loadRunHistory,
+    recipePickRequest,
+    requestRecipePick,
     projectPlaybooks,
     projectKindOf,
     recipeRuns,
     restoreShipped,
     saveRecipe,
+    saveRecipeHeader,
     startRecipeRun,
     stopRecipeRun,
     type EnsureSession,
@@ -48,11 +52,13 @@
   import Modal from "../ui/Modal.svelte";
   import type { OpenMenu } from "../ui/ctxmenu";
   import type { ServerProfile } from "../types";
-  import { folderName, isPinned, sanitizeSources, togglePin, type LibraryFolder, type ProjectBookmark } from "./bookmarks";
+  import { folderName, isPinned, sanitizeSources, togglePin, type LibraryFolder, type ProjectBookmark, type ScenarioSchedule } from "./bookmarks";
   import type { ProjectKind } from "./project";
   import LibraryTree from "./LibraryTree.svelte";
+  import NewScenarioDialog from "./NewScenarioDialog.svelte";
+  import HeaderForm from "./HeaderForm.svelte";
   import RecipeForm, { type RunAsk } from "./RecipeForm.svelte";
-  import { freeFileName, playbookFileName, playbookTemplate, recipeFileName, recipeTemplate } from "./recipe";
+  import { freeFileName, playbookFileName, playbookTemplate, recipeFileName, recipeTemplate, type RecipeMeta } from "./recipe";
   import { itemName, type LibraryItem, type LibraryRecipe } from "./recipelib";
   import {
     buildLibraryRows,
@@ -64,6 +70,9 @@
     type ProjectEntry,
   } from "./libtree";
   import RunHosts from "./RunHosts.svelte";
+  import ScheduleDialog from "./ScheduleDialog.svelte";
+  import { nextRuns, parseCron } from "../utilities/cron";
+  import { currentLocale } from "../i18n";
 
   let {
     visible = true,
@@ -126,6 +135,26 @@
   let collapsed = $state.raw<ReadonlySet<string>>(new Set());
   let menu = $state<OpenMenu | null>(null);
   let runsOpen = $state(false);
+  // The history file is read once, when the runs are first shown (ADR 0093).
+  let runsShown = false;
+  $effect(() => {
+    if (!visible || !runsOpen || runsShown) return;
+    runsShown = true;
+    untrack(() => void loadRunHistory());
+  });
+  // An ask from outside — «Repeat», a quick scenario, ⌘K (ADR 0093): the recipe
+  // opens picked, with the servers the ask named. One older than this panel is
+  // not its ask: it was answered by the panel that stood here before.
+  const born = Date.now();
+  let preset = $state<{ seq: number; servers: string[] } | null>(null);
+  $effect(() => {
+    const ask = recipePickRequest();
+    if (!ask || ask.at < born) return;
+    untrack(() => {
+      pick = { kind: "item", id: ask.recipeId };
+      preset = { seq: ask.seq, servers: ask.serverIds };
+    });
+  });
   let dragGhost = $state<{ label: string; icon: "folder" | "package" | "script"; x: number; y: number } | null>(null);
 
   const lib = $derived(library());
@@ -174,6 +203,34 @@
   const runs = $derived(recipeRuns());
   const running = $derived(runs.filter((r) => r.endedAt === null).length);
   let asking = $state<{ recipe: LibraryRecipe; ask: RunAsk; prod: string[] } | null>(null);
+  /** «Clear» asks: the history file does not come back (ADR 0093). */
+  let clearing = $state(false);
+
+  // ── The recipe's schedule (ADR 0094) ──────────────────────────────────────
+  let scheduling = $state<{ recipe: LibraryRecipe; ask: RunAsk } | null>(null);
+  const scheduleOf = (recipeId: string): ScenarioSchedule | null => settings.scenarioSchedules.find((x) => x.recipeId === recipeId) ?? null;
+
+  function saveSchedule(s: ScenarioSchedule) {
+    scheduling = null;
+    settings.scenarioSchedules = [...settings.scenarioSchedules.filter((x) => x.id !== s.id && x.recipeId !== s.recipeId), s];
+  }
+
+  function toggleSchedule(id: string, enabled: boolean) {
+    settings.scenarioSchedules = settings.scenarioSchedules.map((x) => (x.id === id ? { ...x, enabled, offWhy: enabled ? null : x.offWhy } : x));
+  }
+
+  function removeSchedule(id: string) {
+    settings.scenarioSchedules = settings.scenarioSchedules.filter((x) => x.id !== id);
+  }
+
+  const WHY_KEYS: Record<string, Parameters<typeof t>[0]> = {
+    prod: "scenarios.schedule.refused.prod",
+    sudoPassword: "scenarios.schedule.refused.sudoPassword",
+    secret: "scenarios.schedule.refused.secret",
+    broken: "scenarios.schedule.refused.broken",
+    gone: "scenarios.schedule.refused.gone",
+  };
+  const fmtNext = (d: Date) => new Intl.DateTimeFormat(currentLocale(), { dateStyle: "medium", timeStyle: "short" }).format(d);
 
   function requestRun(r: LibraryRecipe, ask: RunAsk) {
     const prod = servers.filter((s) => ask.serverIds.includes(s.id) && isProdServer(s)).map((s) => s.alias);
@@ -269,35 +326,55 @@
 
   // ── The library's files ───────────────────────────────────────────────────
   let creating = $state<"recipe" | "playbook" | null>(null);
-  let newName = $state("");
-  let newProblem = $state("");
   let deleting = $state<LibraryItem | null>(null);
 
   function startCreating(kind: "recipe" | "playbook") {
-    newName = "";
-    newProblem = "";
     creating = kind;
   }
 
-  async function createItem() {
-    const name = newName.trim();
-    if (!name) {
-      newProblem = t("scenarios.new.nameRequired");
-      return;
-    }
-    const playbook = creating === "playbook";
+  /** "New scenario" (ADR 0092): the file is written from the form's description and opens in the editor. */
+  async function createScenario(ask: { kind: "recipe"; meta: RecipeMeta } | { kind: "playbook"; name: string; description: string }) {
     const file = freeFileName(
-      playbook ? playbookFileName(name) : recipeFileName(name),
+      ask.kind === "playbook" ? playbookFileName(ask.name) : recipeFileName(ask.meta.name),
       lib.own.map((r) => r.file),
     );
-    const text = playbook ? playbookTemplate(name, t("scenarios.new.description")) : recipeTemplate(name, t("scenarios.new.description"));
+    const text = ask.kind === "playbook" ? playbookTemplate(ask.name, ask.description) : recipeTemplate(ask.meta, (k) => t(k as MessageKey));
     try {
       const path = await saveRecipe(file, text);
       creating = null;
       pick = { kind: "item", id: path };
       onEditRecipe(path);
     } catch (e) {
-      newProblem = String(e);
+      notifyError(t("scenarios.new.failed", { error: String(e) }), { source: "scenarios" });
+    }
+  }
+
+  // ── The description of a recipe of «Mine» (ADR 0092) ──────────────────────
+  /** The recipe whose header the form is editing; its present header, or empty fields for one without. */
+  let editing = $state<LibraryRecipe | null>(null);
+
+  const editingInitial = $derived.by(() => {
+    const r = editing;
+    if (!r) return null;
+    return r.meta ?? { name: r.file.replace(/\.sh$/i, ""), description: "", os: [], sudo: false, check: false, params: [] };
+  });
+
+  function editHeader(r: LibraryRecipe) {
+    if (r.origin !== "own") {
+      onEditRecipe(r.id);
+      return;
+    }
+    editing = r;
+  }
+
+  async function saveHeader(meta: RecipeMeta) {
+    const r = editing;
+    editing = null;
+    if (!r) return;
+    try {
+      await saveRecipeHeader(r, meta);
+    } catch (e) {
+      notifyError(t("scenarios.header.saveFailed", { error: String(e) }), { source: "scenarios" });
     }
   }
 
@@ -463,8 +540,8 @@
         <Icon name="chevronLeft" size={14} />
       </button>
       <span class="truncate text-xs text-text">{t("scenarios.tab.runs")}</span>
-      {#if runs.length}
-        <button type="button" class="ml-auto rounded px-1.5 text-meta text-muted hover:bg-edge hover:text-text" onclick={clearRecipeRuns}>{t("scenarios.runs.clear")}</button>
+      {#if runs.some((r) => r.endedAt !== null)}
+        <button type="button" class="ml-auto rounded px-1.5 text-meta text-muted hover:bg-edge hover:text-text" onclick={() => (clearing = true)}>{t("scenarios.runs.clear")}</button>
       {/if}
     {:else}
       <FilterField bind:value={query} placeholder={t("scenarios.filter")} shown={query ? shownCount : null} total={query ? total : null} class="min-w-0 flex-1" testid="scenarios-filter" />
@@ -522,6 +599,8 @@
       onrun={(ask) => {
         if (item?.kind === "recipe") requestRun(item, ask);
       }}
+      preset={preset}
+      onschedule={item?.kind === "recipe" ? (ask) => (scheduling = { recipe: item, ask }) : undefined}
       onrunplaybook={(action) => {
         if (item) onRunPlaybook(item.id, node, action);
       }}
@@ -529,6 +608,7 @@
       onopenproject={(b) => onOpenProject(b)}
       onpin={pin}
       onedit={item ? () => onEditRecipe(item.id) : undefined}
+      oneditheader={item?.kind === "recipe" ? () => editHeader(item) : undefined}
       ondeleteproject={entry && isLibraryProject(entry.b.root) ? () => (deletingProject = entry) : undefined}
       ondelete={item?.origin === "own" ? () => (deleting = item) : undefined}
       onback={wide ? undefined : () => (pick = null)}
@@ -543,28 +623,78 @@
   {#if runsOpen}
     {@render head()}
     <div class="min-h-0 flex-1 overflow-y-auto" data-testid="scenarios-runs">
-      {#if runs.length === 0}
-        <EmptyState icon="listCheck" title={t("scenarios.runs.none")} hint={t("scenarios.runs.noneHint")} />
-      {:else}
-        {#each runs as r (r.id)}
-          {@const done = r.hosts.filter((h) => hostDone(h.state)).length}
-          <section class="border-b border-edge px-2.5 py-1.5">
-            <div class="flex items-center gap-2 text-xs">
-              <span class="font-medium text-text">{r.name}</span>
-              <span class="rounded px-1 text-caption {r.mode === 'check' ? 'bg-accent/15 text-accent' : 'bg-warn/15 text-warn'}">
-                {r.mode === "check" ? t("scenarios.runs.check") : t("scenarios.runs.apply")}
+      {#if settings.scenarioSchedules.length}
+        <section class="border-b border-edge px-2.5 py-1.5" data-testid="schedules-list">
+          <h3 class="mb-1 text-meta text-muted">{t("scenarios.schedule.list", { count: settings.scenarioSchedules.length })}</h3>
+          {#each settings.scenarioSchedules as s (s.id)}
+            {@const recipe = all.find((x) => x.id === s.recipeId) ?? null}
+            {@const parsed = parseCron(s.cron)}
+            {@const next = parsed.ok ? (nextRuns(parsed.fields, new Date(), 1)[0] ?? null) : null}
+            <div class="flex items-center gap-2 py-0.5 text-xs">
+              <input
+                type="checkbox"
+                class="accent-accent"
+                aria-label={t("scenarios.schedule.enabled")}
+                checked={s.enabled}
+                onchange={(e) => toggleSchedule(s.id, (e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span class="truncate text-text">{recipe ? itemName(recipe) : s.recipeId}</span>
+              <span class="shrink-0 rounded px-1 text-caption {s.mode === 'check' ? 'bg-accent/15 text-accent' : 'bg-warn/15 text-warn'}">
+                {s.mode === "check" ? t("scenarios.runs.check") : t("scenarios.runs.apply")}
               </span>
-              <span class="text-meta text-muted">{new Date(r.startedAt).toLocaleTimeString()} · {done}/{r.hosts.length}</span>
-              {#if r.endedAt === null}
-                <button type="button" class="ml-auto rounded border border-edge px-1.5 text-meta text-text hover:border-danger hover:text-danger" disabled={r.stopping} onclick={() => stopRecipeRun(r.id)}>
-                  {r.stopping ? t("scenarios.runs.stopping") : t("scenarios.runs.stop")}
-                </button>
+              <span class="shrink-0 font-mono text-meta text-muted">{s.cron}</span>
+              {#if next && s.enabled}<span class="shrink-0 truncate text-meta text-muted">· {fmtNext(next)}</span>{/if}
+              {#if !s.enabled && s.offWhy}
+                <span class="shrink-0 truncate text-meta text-warn" use:tooltip={t(WHY_KEYS[s.offWhy] ?? WHY_KEYS.broken)}>{t("scenarios.schedule.off", { why: t(WHY_KEYS[s.offWhy] ?? WHY_KEYS.broken) })}</span>
               {/if}
+              <button
+                type="button"
+                class="ml-auto shrink-0 rounded p-0.5 text-muted hover:bg-edge hover:text-danger"
+                aria-label={t("scenarios.schedule.remove")}
+                use:tooltip={t("scenarios.schedule.remove")}
+                onclick={() => removeSchedule(s.id)}
+              >
+                <Icon name="trash" size={12} />
+              </button>
             </div>
-            <RunHosts run={r} onask={onAsk ? (h) => askAi(r, h) : undefined} />
-          </section>
-        {/each}
+          {/each}
+        </section>
       {/if}
+      {#if runs.length === 0 && settings.scenarioSchedules.length === 0}
+        <EmptyState icon="listCheck" title={t("scenarios.runs.none")} hint={t("scenarios.runs.noneHint")} />
+      {/if}
+      {#each runs as r (r.id)}
+        {@const done = r.hosts.filter((h) => hostDone(h.state)).length}
+        <section class="border-b border-edge px-2.5 py-1.5" data-testid="run-row">
+          <div class="flex items-center gap-2 text-xs">
+            <span class="font-medium text-text">{r.name}</span>
+            <span class="shrink-0 rounded px-1 text-caption {r.mode === 'check' ? 'bg-accent/15 text-accent' : 'bg-warn/15 text-warn'}">
+              {r.mode === "check" ? t("scenarios.runs.check") : t("scenarios.runs.apply")}
+            </span>
+            {#if r.origin === "schedule"}<span class="shrink-0 rounded bg-edge px-1 text-caption text-muted">{t("scenarios.runs.bySchedule")}</span>{/if}
+            <span class="truncate text-meta text-muted">{new Date(r.startedAt).toLocaleString()} · {done}/{r.hosts.length}</span>
+            {#if r.endedAt === null}
+              <button type="button" class="ml-auto shrink-0 rounded border border-edge px-1.5 text-meta text-text hover:border-danger hover:text-danger" disabled={r.stopping} onclick={() => stopRecipeRun(r.id)}>
+                {r.stopping ? t("scenarios.runs.stopping") : t("scenarios.runs.stop")}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="ml-auto shrink-0 rounded border border-edge px-1.5 text-meta text-text hover:border-accent"
+                data-testid="run-repeat"
+                onclick={() => {
+                  requestRecipePick(r.recipeId, r.hosts.map((h) => h.serverId));
+                  runsOpen = false;
+                }}
+              >
+                {t("scenarios.runs.repeat")}
+              </button>
+            {/if}
+          </div>
+          <RunHosts run={r} onask={r.live && onAsk ? (h) => askAi(r, h) : undefined} />
+          {#if !r.live}<p class="text-caption text-muted">{t("scenarios.runs.outputNotSaved")}</p>{/if}
+        </section>
+      {/each}
     </div>
   {:else if !wide && pick && (item || entry)}
     {@render detail()}
@@ -592,6 +722,7 @@
           onrenamefolder={renameFolder}
           onremovefolder={(id) => (removing = settings.scenarioFolders.find((f) => f.id === id) ?? null)}
           onedititem={(r) => onEditRecipe(r.id)}
+          oneditheaderitem={editHeader}
           oncopyitem={(r) => void copyToMine(r)}
           ondeleteitem={(r) => (deleting = r)}
           onmove={move}
@@ -609,6 +740,29 @@
 </div>
 
 <ContextMenu {menu} onclose={() => (menu = null)} />
+
+<ScheduleDialog
+  open={scheduling !== null}
+  recipe={scheduling?.recipe ?? null}
+  ask={scheduling ? { serverIds: scheduling.ask.serverIds, mode: scheduling.ask.mode, elevation: scheduling.ask.elevation === "sudoPassword" ? "sudo" : scheduling.ask.elevation } : null}
+  schedule={scheduling ? scheduleOf(scheduling.recipe.id) : null}
+  {servers}
+  onsave={saveSchedule}
+  onclose={() => (scheduling = null)}
+/>
+
+<ConfirmDialog
+  open={clearing}
+  title={t("scenarios.runs.clearAskTitle")}
+  confirmLabel={t("scenarios.runs.clear")}
+  onconfirm={() => {
+    clearing = false;
+    void clearRecipeRuns();
+  }}
+  oncancel={() => (clearing = false)}
+>
+  <span class="block">{t("scenarios.runs.clearAskBody")}</span>
+</ConfirmDialog>
 
 <!-- The drag's ghost: fixed, so it stands here, beside the panel's query container. -->
 {#if dragGhost}
@@ -719,26 +873,10 @@
   </form>
 </Modal>
 
-<Modal open={creating !== null} title={creating === "playbook" ? t("scenarios.newPlaybook.title") : t("scenarios.new.title")} width="w-96" showClose onclose={() => (creating = null)}>
-  <form
-    class="space-y-2"
-    onsubmit={(e) => {
-      e.preventDefault();
-      void createItem();
-    }}
-  >
-    <label class="block text-xs text-muted" for="new-recipe-name">{t("scenarios.new.name")}</label>
-    <input
-      id="new-recipe-name"
-      class="w-full rounded border border-edge bg-panel px-2 py-1 text-sm text-text outline-none focus:border-accent"
-      bind:value={newName}
-      oninput={() => (newProblem = "")}
-    />
-    <p class="text-meta text-muted">{creating === "playbook" ? t("scenarios.newPlaybook.hint") : t("scenarios.new.hint")}</p>
-    {#if newProblem}<p class="text-meta text-danger" role="alert">{newProblem}</p>{/if}
-    <div class="flex justify-end gap-2">
-      <button type="button" class="rounded border border-edge px-3 py-1 text-xs text-text" onclick={() => (creating = null)}>{t("common.cancel")}</button>
-      <button type="submit" class="rounded bg-accent px-3 py-1 text-xs text-panel">{t("scenarios.new.create")}</button>
-    </div>
-  </form>
+<NewScenarioDialog open={creating !== null} kind={creating ?? "recipe"} onkind={(k) => (creating = k)} oncreate={(ask) => void createScenario(ask)} onclose={() => (creating = null)} />
+
+<Modal open={editing !== null} title={editing?.meta ? t("scenarios.header.edit") : t("scenarios.header.add")} width="w-[46rem]" showClose onclose={() => (editing = null)}>
+  {#if editing && editingInitial}
+    <HeaderForm initial={editingInitial} onsave={(meta) => void saveHeader(meta)} oncancel={() => (editing = null)} />
+  {/if}
 </Modal>

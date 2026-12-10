@@ -18,13 +18,15 @@
 //   apply() { …; }
 //   case "${VTERM_MODE:-apply}" in check) check ;; *) apply ;; esac
 
-export type ParamType = "text" | "bool" | "secret";
+export type ParamType = "text" | "bool" | "secret" | "choice";
 
 export interface RecipeParam {
   /** The variable the script reads: `[A-Z_][A-Z0-9_]*`. */
   name: string;
   label: string;
   type: ParamType;
+  /** What a `choice` offers (empty for every other type). */
+  options: string[];
   /** The value offered first ("" — none; "true"/"false" for a switch). */
   default: string;
   /** An empty value is refused before the run. */
@@ -47,6 +49,9 @@ export type RecipeParse = { ok: true; meta: RecipeMeta } | { ok: false; error: s
 /** Variables a parameter may not be: the shell's own and the run's. */
 const RESERVED = new Set(["VTERM_MODE", "PATH", "HOME", "IFS", "PS1", "PS2", "PS4", "ENV", "SHELL", "PWD", "OLDPWD", "SUDO_USER", "DEBIAN_FRONTEND"]);
 const PARAM_NAME = /^[A-Z_][A-Z0-9_]*$/;
+
+/** Whether a variable is the shell's own or the run's, so no parameter may take it. */
+export const isReservedParam = (name: string): boolean => RESERVED.has(name);
 
 /** Split `s` on `sep` outside quotes, brackets and braces. */
 function splitTop(s: string, sep: string): string[] {
@@ -158,12 +163,18 @@ export function parseRecipe(text: string): RecipeParse {
       if (meta.params.some((p) => p.name === key)) return { ok: false, error: `parameter twice: ${key}` };
       const m = value === "" ? {} : flowMap(value);
       if (!m) return { ok: false, error: `parameter ${key}: { label: …, default: … }` };
-      const type: ParamType = m.type === "bool" || m.type === "secret" ? m.type : "text";
+      const type: ParamType = m.type === "bool" || m.type === "secret" || m.type === "choice" ? m.type : "text";
+      const options = type === "choice" ? list(m.options ?? "") : [];
+      if (type === "choice" && options.length < 2) return { ok: false, error: `parameter ${key}: a choice offers two options or more` };
+      const fallback = type === "secret" ? "" : type === "bool" ? String(truthy(m.default)) : (m.default ?? "");
+      // A default the choice does not offer would make the field lie: none is taken instead.
+      const def = type === "choice" && fallback !== "" && !options.includes(fallback) ? "" : fallback;
       meta.params.push({
         name: key,
         label: m.label || key,
         type,
-        default: type === "secret" ? "" : type === "bool" ? String(truthy(m.default)) : (m.default ?? ""),
+        options,
+        default: def,
         required: truthy(m.required),
         hint: m.hint ?? "",
       });
@@ -198,6 +209,63 @@ export function parseRecipe(text: string): RecipeParse {
   return { ok: true, meta };
 }
 
+// ── Writing a header back (ADR 0092) ─────────────────────────────────────────
+
+/**
+ * The header of `meta` as `parseRecipe` reads it: `# vterm:` and its lines,
+ * every value written through `headerValue`. A key that is false or empty is
+ * left out; a parameter writes only what it has.
+ */
+export function headerText(meta: RecipeMeta): string {
+  const lines = ["# vterm:", `#   name: ${headerValue(meta.name)}`];
+  if (meta.description !== "") lines.push(`#   description: ${headerValue(meta.description)}`);
+  if (meta.os.length) lines.push(`#   os: ${meta.os.length === 1 ? headerValue(meta.os[0]) : `[${meta.os.map(headerValue).join(", ")}]`}`);
+  if (meta.sudo) lines.push("#   sudo: true");
+  if (meta.check) lines.push("#   check: true");
+  if (meta.params.length) {
+    lines.push("#   params:");
+    for (const p of meta.params) {
+      const parts = [`label: ${headerValue(p.label)}`];
+      if (p.type !== "text") parts.push(`type: ${p.type}`);
+      if (p.type === "choice") parts.push(`options: [${p.options.map(headerValue).join(", ")}]`);
+      if (p.default !== "") parts.push(`default: ${headerValue(p.default)}`);
+      if (p.required) parts.push("required: true");
+      if (p.hint) parts.push(`hint: ${headerValue(p.hint)}`);
+      lines.push(`#     ${p.name}: { ${parts.join(", ")} }`);
+    }
+  }
+  return lines.join("\n");
+}
+
+/** A chunk of text split keeping its line ending, without that ending. */
+const withoutEol = (c: string): string => c.replace(/\r?\n$/, "");
+
+/**
+ * `text` with the header of `meta` in place of its own: the header's lines go,
+ * the new ones stand where they did — or, when the file had none, right after
+ * the shebang. The body stays byte for byte as it was, its line endings with it
+ * (a CRLF file keeps CRLF).
+ */
+export function withHeader(text: string, meta: RecipeMeta): string {
+  // Split keeping each line's ending, so the body is joined back exactly as it came.
+  const chunks = text.split(/(?<=\n)/);
+  let start = chunks.findIndex((c) => /^#\s*vterm:\s*$/.test(withoutEol(c)));
+  let end: number;
+  if (start < 0) {
+    start = /^#!/.test(chunks[0] ?? "") ? 1 : 0;
+    end = start;
+  } else {
+    end = start + 1;
+    for (let i = start + 1; i < chunks.length; i++) {
+      if (!/^#(\s{2,}.*)?$/.test(withoutEol(chunks[i]))) break;
+      end = i + 1;
+    }
+  }
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const header = headerText(meta).split("\n").map((l) => `${l}${eol}`);
+  return [...chunks.slice(0, start), ...header, ...chunks.slice(end)].join("");
+}
+
 /** A value in single quotes for a POSIX shell. */
 export const shQuote = (v: string): string => `'${v.replace(/'/g, `'\\''`)}'`;
 
@@ -221,12 +289,13 @@ export function recipeScript(text: string, meta: RecipeMeta, values: Record<stri
   return `${lines.join("\n")}\n${text.replace(/\r\n?/g, "\n")}`;
 }
 
-/** Why the values cannot run: the first required parameter left empty, or a line break in a value. */
-export function valuesProblem(meta: RecipeMeta, values: Record<string, string>): { param: string; why: "required" | "newline" } | null {
+/** Why the values cannot run: the first required parameter left empty, a line break in a value, or a value the choice does not offer. */
+export function valuesProblem(meta: RecipeMeta, values: Record<string, string>): { param: string; why: "required" | "newline" | "choice" } | null {
   for (const p of meta.params) {
     const v = values[p.name] ?? p.default;
     if (p.required && v.trim() === "") return { param: p.name, why: "required" };
     if (p.type === "secret" && /[\r\n]/.test(v)) return { param: p.name, why: "newline" };
+    if (p.type === "choice" && v !== "" && !p.options.includes(v)) return { param: p.name, why: "choice" };
   }
   return null;
 }
@@ -276,29 +345,44 @@ export function freeFileName(name: string, taken: readonly string[]): string {
   }
 }
 
-/** A new recipe to start from: the header, a check, an apply, the last line. */
-export function recipeTemplate(name: string, description: string): string {
+/**
+ * A new recipe to start from (ADR 0092): the header as the form wrote it, the
+ * keys it holds said in comments (`tr` — the reader's language), then the body:
+ * `set -eu`, a check (when there is one), an apply, and the last line that
+ * picks between them. The parser takes no loose lines in the header, so the
+ * hints stand under it, as ordinary comments.
+ */
+export function recipeTemplate(meta: RecipeMeta, tr: (key: string) => string): string {
+  const hint = (key: string, fallback: string) => {
+    const v = tr(`scenarios.header.hint.${key}`);
+    return v && v !== `scenarios.header.hint.${key}` ? v : fallback;
+  };
   return [
     "#!/bin/sh",
-    "# vterm:",
-    `#   name: ${name}`,
-    `#   description: ${description}`,
-    "#   os: [debian, ubuntu, rhel]",
-    "#   sudo: true",
-    "#   check: true",
-    "#   params:",
-    "#     NAME: { label: Name, default: example }",
-    "set -eu",
+    headerText(meta),
     "",
-    "# 0 — already so, 1 — would change; print what.",
-    "check() {",
-    '  [ -e "/etc/$NAME" ] && { echo "already so"; return 0; }',
-    '  echo "would create /etc/$NAME"; return 1',
-    "}",
+    `# ${hint("lead", "The header above describes the scenario for vterm (these are comments, the script ignores them):")}`,
+    `# ${hint("name", "name — its name in the list")}`,
+    `# ${hint("description", "description — what the script does")}`,
+    `# ${hint("os", "os — the systems it was written for")}`,
+    `# ${hint("sudo", "sudo: true — needs root")}`,
+    `# ${hint("check", "check: true — has check(): 0 — already so, 1 — would change")}`,
+    `# ${hint("params", "params — asked for before a run; reaches the script as $NAME variables")}`,
+    `# ${hint("types", "types: text, bool (yes / no), secret (never saved), choice (options: […])")}`,
+    "",
+    "set -eu",
+    ...(meta.check
+      ? [
+          "",
+          "# 0 — already so, 1 — would change; print what.",
+          "check() {",
+          '  echo "would change"; return 1',
+          "}",
+        ]
+      : []),
     "",
     "apply() {",
-    '  touch "/etc/$NAME"',
-    '  echo "created /etc/$NAME"',
+    '  echo "done"',
     "}",
     "",
     'case "${VTERM_MODE:-apply}" in check) check ;; *) apply ;; esac',

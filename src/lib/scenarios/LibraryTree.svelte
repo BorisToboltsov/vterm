@@ -15,7 +15,7 @@
   import { folderName as folderNameOf } from "./bookmarks";
   import { nextCursor } from "../files/filekeys";
   import type { LibraryFolder, ProjectBookmark } from "./bookmarks";
-  import { itemName, type LibraryItem } from "./recipelib";
+  import { itemName, type LibraryItem, type LibraryRecipe } from "./recipelib";
   import { dropAllowed, memberKeyOfItem, memberKeyOfProject, type LibRow, type Pick, type ProjectEntry } from "./libtree";
 
   let {
@@ -37,6 +37,7 @@
     onrenamefolder,
     onremovefolder,
     onedititem,
+    oneditheaderitem,
     oncopyitem,
     ondeleteitem,
     onmove,
@@ -69,6 +70,8 @@
     onrenamefolder: (id: string) => void;
     onremovefolder: (id: string) => void;
     onedititem: (item: LibraryItem) => void;
+    /** A recipe of «Mine»: edit its description (ADR 0092); a source's is edited in the editor. */
+    oneditheaderitem: (item: LibraryRecipe) => void;
     oncopyitem: (item: LibraryItem) => void;
     ondeleteitem: (item: LibraryItem) => void;
     /** Files a loose item or a project into a folder (null — out of every folder). */
@@ -168,16 +171,20 @@
   function openItemMenu(e: MouseEvent, row: Extract<LibRow, { kind: "item" }>) {
     e.preventDefault();
     e.stopPropagation();
-    const memberKey = memberKeyOfItem(row.item.id);
+    const item = row.item;
+    const memberKey = memberKeyOfItem(item.id);
     onmenu({
       x: e.clientX,
       y: e.clientY,
       items: [
-        { icon: "pencil", label: t("scenarios.recipe.edit"), onSelect: () => onedititem(row.item) },
+        { icon: "pencil", label: t("scenarios.recipe.edit"), onSelect: () => onedititem(item) },
+        ...(item.kind === "recipe" && item.origin === "own"
+          ? [{ icon: "listCheck" as const, label: item.meta ? t("scenarios.header.edit") : t("scenarios.header.add"), onSelect: () => oneditheaderitem(item) }]
+          : []),
         { kind: "submenu", key: "move", icon: "folder", label: t("scenarios.moveTo"), items: moveToItems(memberKey) },
-        ...(row.item.origin === "source"
-          ? [{ icon: "copy" as const, label: t("scenarios.recipe.copy"), onSelect: () => oncopyitem(row.item) }]
-          : [{ kind: "separator" as const }, { icon: "trash" as const, danger: true, label: t("scenarios.recipe.delete"), onSelect: () => ondeleteitem(row.item) }]),
+        ...(item.origin === "source"
+          ? [{ icon: "copy" as const, label: t("scenarios.recipe.copy"), onSelect: () => oncopyitem(item) }]
+          : [{ kind: "separator" as const }, { icon: "trash" as const, danger: true, label: t("scenarios.recipe.delete"), onSelect: () => ondeleteitem(item) }]),
       ],
     });
   }

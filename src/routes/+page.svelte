@@ -156,6 +156,9 @@
   import EditorTab from "#lib/editor/EditorTab.svelte";
   import PipelinesTab from "#lib/pipeline/PipelinesTab.svelte";
   import ScenariosPanel from "#lib/scenarios/ScenariosPanel.svelte";
+  import QuickRecipesDialog from "#lib/scenarios/QuickRecipesDialog.svelte";
+  import type { LibraryRecipe } from "#lib/scenarios/recipelib.ts";
+  import { libraryCommands } from "#lib/scenarios/palette.ts";
   import ProjectView from "#lib/scenarios/ProjectView.svelte";
   import DbPanel from "#lib/db/DbPanel.svelte";
   import DbConsole from "#lib/db/DbConsole.svelte";
@@ -170,7 +173,7 @@
   import NewProjectDialog from "#lib/scenarios/NewProjectDialog.svelte";
   import { folderName, isPinned as isProjectPinned, togglePin, type ProjectBookmark } from "#lib/scenarios/bookmarks.ts";
   import type { ProjectKind } from "#lib/scenarios/project.ts";
-  import { forgetScenarios, library, saveRecipe } from "#lib/stores/scenarios.svelte.ts";
+  import { forgetScenarios, library, requestRecipePick, saveRecipe, tickSchedules } from "#lib/stores/scenarios.svelte.ts";
   import { asRecipe, freeFileName, recipeFileName } from "#lib/scenarios/recipe.ts";
   import DiffModal from "#lib/editor/DiffModal.svelte";
   import ToolInstallDialog from "#lib/editor/ToolInstallDialog.svelte";
@@ -681,6 +684,36 @@
       tabsState.list.find((x) => x.kind === "ssh" && !x.attach && x.serverId === serverId && dockConnection(x.status) === "connected")?.sessionId ?? null
     );
   }
+
+  // ── Quick scenarios (ADR 0093) ──────────────────────────────────────────────
+  // What a row of the server tree offers in its menu: the recipes set up for
+  // it. Choosing one opens the Scenarios panel with the recipe and the row's
+  // servers — nothing runs. The dialog that sets the row's list is this page's.
+
+  /** The row whose quick scenarios are being set up. */
+  let quickSetup = $state<{ key: string; serverIds: string[] } | null>(null);
+  /** The recipes of the library the dialog offers, by name. */
+  const libRecipes = $derived(library().own.concat(library().sources).filter((r): r is LibraryRecipe => r.kind === "recipe" && r.meta !== null));
+  const quickOfRow = (key: string) => settings.quickRecipes[key] ?? [];
+  const quickNameOf = (recipeId: string): string | null => libRecipes.find((r) => r.id === recipeId)?.meta?.name ?? null;
+  const quickRowName = (key: string): string => {
+    if (key.startsWith("server:")) {
+      const id = key.slice(7);
+      return servers.find((x) => x.id === id)?.alias ?? id;
+    }
+    return key.startsWith("folder:") ? nameOf(key.slice(7)) : key;
+  };
+
+  /** The schedules' tick (ADR 0094): one timer a minute, the main window alone — a missed minute is not caught up. */
+  $effect(() => {
+    if (!isMainWindow) return;
+    void library();
+    void servers;
+    const tick = () => void tickSchedules(new Date(), servers, sessionForServer);
+    tick();
+    const timer = setInterval(tick, 60_000);
+    return () => clearInterval(timer);
+  });
 
   /**
    * A playbook of a project of the Scenarios list (ADR 0091): the project's
@@ -1693,6 +1726,19 @@
         keywords: "new ansible project playbook inventory новый проект ansible инвентарь",
         run: askNewProject } satisfies CommandItem,
     ]),
+    // Each recipe and playbook of the library (ADR 0093): choosing opens the
+    // panel with it picked, its servers from the last run — nothing runs.
+    ...(!isPanelHidden("scenarios")
+      ? libraryCommands(
+          [...library().own, ...library().sources],
+          (r) => `${t(r.kind === "recipe" ? "scenarios.kind.recipe" : "scenarios.kind.playbook")} · ${r.file}`,
+          (id) => {
+            revealPanel("scenarios");
+            requestRecipePick(id, settings.scenarioTargets[id] ?? []);
+          },
+          t("palette.scenarios"),
+        )
+      : []),
     { id: "act:toggle-bottom",
       title: displayedLayout.bottom.collapsed ? t("palette.showBottomPanel") : t("palette.hideBottomPanel"),
       icon: "layoutGrid", group: t("palette.groupActions"),
@@ -3272,6 +3318,15 @@
       onDeleteFolder={(p) => folderModals?.openDelete(p, serversInSubtree(servers, p).length)}
       onMoveServer={requestMoveServer}
       onMoveFolder={requestMoveFolder}
+      quick={{
+        recipesOf: quickOfRow,
+        nameOf: quickNameOf,
+        onpick: (recipeId, serverIds) => {
+          revealPanel("scenarios");
+          requestRecipePick(recipeId, serverIds);
+        },
+        onsetup: (key, serverIds) => (quickSetup = { key, serverIds }),
+      }}
     />
   {:else}
     {@const tab = findTab(sid)}
@@ -4949,6 +5004,23 @@
 
 <!-- Session recordings library (Phase 11) -->
 <RecordingsPanel bind:open={showRecordings} onOpenScript={openGeneratedScript} />
+
+<!-- The quick scenarios of a row of the server tree (ADR 0093) -->
+<QuickRecipesDialog
+  open={quickSetup !== null}
+  row={quickSetup ? { name: quickRowName(quickSetup.key), picked: quickOfRow(quickSetup.key) } : null}
+  recipes={libRecipes}
+  onsave={(ids) => {
+    const key = quickSetup?.key;
+    quickSetup = null;
+    if (!key) return;
+    const next = { ...settings.quickRecipes };
+    if (ids.length) next[key] = ids;
+    else delete next[key];
+    settings.quickRecipes = next;
+  }}
+  onclose={() => (quickSetup = null)}
+/>
 
 <!-- Global non-blocking notifications -->
 <Toast />

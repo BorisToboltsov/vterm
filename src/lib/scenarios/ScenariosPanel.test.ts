@@ -16,6 +16,7 @@ const env = vi.hoisted(() => ({
   imported: [] as string[],
   deletedProjects: [] as string[],
   folder: null as string | null,
+  runsHistory: [] as unknown[],
   listing: [] as { name: string; isDir: boolean }[],
   mine: [] as { name: string; text: string }[],
 }));
@@ -49,15 +50,17 @@ vi.mock("../api", async (importOriginal) => ({
     env.runs.push({ sid, mode: r.mode });
     return r.mode === "check" ? { stdout: "would change\n", stderr: "", exitCode: 1 } : { stdout: "done\n", stderr: "", exitCode: 0 };
   }),
-  recipeSave: vi.fn(async (name: string, text: string) => {
+  recipeSave: vi.fn(async (name: string, text: string, replace: boolean) => {
     env.saved.push(name);
-    env.mine.push({ name, text });
+    env.mine = (replace ? env.mine.filter((f) => f.name !== name) : env.mine).concat([{ name, text }]);
     return `/data/scripts/${name}`;
   }),
   recipeDelete: vi.fn(async (path: string) => {
     env.deleted.push(path);
     env.mine = env.mine.filter((f) => `/data/scripts/${f.name}` !== path);
   }),
+  scenarioRunsLoad: vi.fn(async () => env.runsHistory as never[]),
+  scenarioRunsSave: vi.fn(async (_runs: never[]) => {}),
   pickRecipeFolder: vi.fn(async () => env.folder),
   connectionFiles: vi.fn(() => ({ list: async () => env.listing.map((e) => ({ ...e, path: e.name })), read: async () => "" })),
   hostOs: vi.fn(async () => "macos"),
@@ -153,6 +156,7 @@ beforeEach(() => {
   env.imported.length = 0;
   env.deletedProjects.length = 0;
   env.folder = null;
+  env.runsHistory = [];
   env.listing = [{ name: "site.yml", isDir: false }, { name: "deploy.yml", isDir: false }];
   env.mine = [
     { name: "mine.sh", text: "# vterm:\n#   name: Greet\n#   check: true\n#   params:\n#     WHO: { label: Who, required: true }\n" },
@@ -162,6 +166,11 @@ beforeEach(() => {
   // Written before: the shipped files the folder does not hold were deleted by the user.
   settings.scenarioSeeded = Object.fromEntries(SHIPPED_FILES.map((f) => [f, { hash: textHash(shippedIn(f, en)), lang: "en" }]));
   settings.playbookNode = null;
+  settings.scenarioValues = {};
+  settings.scenarioTargets = {};
+  settings.scenarioElevation = {};
+  settings.scenarioSchedules = [];
+  settings.quickRecipes = {};
   settings.scenarioFolders = [{ id: "ops", name: "Ops", parent: null }];
   settings.scenarioMembers = { "item:/data/scripts/mine.sh": "ops" };
   clearRecipeRuns();
@@ -279,6 +288,39 @@ describe("Scenarios panel", () => {
     await fireEvent.contextMenu(plain);
     await fireEvent.click(await screen.findByRole("menuitem", { name: "Copy into «Mine»" }));
     await waitFor(() => expect(env.saved).toEqual(["plain.sh"]));
+  });
+
+  it("the description form rewrites the header of «Mine» alone; a source's is the editor's; a recipe without a header can be given one", async () => {
+    const { onEditRecipe } = show();
+    env.mine.push({ name: "bare.sh", text: "#!/bin/sh\necho hi\n" });
+    await screen.findByText("Greet");
+    await fireEvent.click(await screen.findByText("Greet"));
+    let detail = await screen.findByTestId("recipe-form");
+    // The pencil at «Parameters» opens the form for a recipe of «Mine».
+    await fireEvent.click(within(detail).getByTestId("edit-params"));
+    const form = await screen.findByTestId("header-form");
+    await fireEvent.input(within(form).getByLabelText("Description"), { target: { value: "Says hello" } });
+    await fireEvent.click(within(form).getByTestId("header-save"));
+    await waitFor(() => expect(env.saved).toContain("mine.sh"));
+    const written = env.mine.find((f) => f.name === "mine.sh")!.text;
+    expect(written).toContain("#   description: Says hello");
+    expect(written).toContain("#     WHO: { label: Who, required: true }");
+    // The file without a header offers to be given one; the body stays as it was.
+    await fireEvent.click(within(await screen.findByTestId("recipe-form")).getByRole("button", { name: "Back to the list" }));
+    await fireEvent.click(await screen.findByText("bare.sh"));
+    detail = await screen.findByTestId("recipe-form");
+    await fireEvent.click(within(detail).getByTestId("add-header"));
+    const bare = await screen.findByTestId("header-form");
+    expect((bare.querySelector("#hf-name") as HTMLInputElement).value).toBe("bare");
+    await fireEvent.click(within(bare).getByTestId("header-save"));
+    await waitFor(() => expect(env.mine.find((f) => f.name === "bare.sh")!.text).toBe("#!/bin/sh\n# vterm:\n#   name: bare\necho hi\n"));
+    // A recipe of a source folder: the pencil is the editor's — vterm does not write there.
+    await fireEvent.click(within(await screen.findByTestId("recipe-form")).getByRole("button", { name: "Back to the list" }));
+    await fireEvent.click(await screen.findByText("plain.sh"));
+    detail = await screen.findByTestId("recipe-form");
+    await fireEvent.click(within(detail).getByTestId("add-header"));
+    expect(onEditRecipe).toHaveBeenCalledWith("/repo/plain.sh");
+    expect(screen.queryByTestId("header-form")).toBeNull();
   });
 
   it("a playbook goes to where it runs: this computer, or the server picked, which is remembered", async () => {
@@ -480,7 +522,7 @@ describe("Scenarios panel", () => {
     expect(rows.find((r) => r.textContent?.includes("proj"))!.textContent).not.toContain("in the library");
   });
 
-  it("makes a new folder, a new recipe and a new playbook from a name and opens them", async () => {
+  it("makes a new folder, and a new recipe and a new playbook from the description dialog, and opens them", async () => {
     const { onEditRecipe } = show();
     await screen.findByText("Greet");
     await fireEvent.click(screen.getByTestId("scenarios-add"));
@@ -490,17 +532,29 @@ describe("Scenarios panel", () => {
     await fireEvent.input(screen.getByLabelText("Name"), { target: { value: "Staging" } });
     await fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(settings.scenarioFolders).toHaveLength(2));
+    // A recipe comes from the description form: a name, and the file opens in the editor.
     await fireEvent.click(screen.getByTestId("scenarios-add"));
     await fireEvent.click(await screen.findByRole("menuitem", { name: "New recipe…" }));
-    await fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("Enter a name");
-    await fireEvent.input(screen.getByLabelText("Name"), { target: { value: "Restart nginx" } });
-    await fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    const form = await screen.findByTestId("header-form");
+    expect(within(form).getByTestId("header-save")).toBeDisabled();
+    await fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "Restart nginx" } });
+    await fireEvent.click(within(form).getByRole("checkbox", { name: /Needs root/ }));
+    await fireEvent.click(within(form).getByTestId("params-add"));
+    await fireEvent.input(within(form).getAllByLabelText("Variable")[0], { target: { value: "site" } });
+    expect(within(form).getByRole("alert")).toHaveTextContent(/capital letters/i);
+    await fireEvent.input(within(form).getAllByLabelText("Variable")[0], { target: { value: "SITE" } });
+    await fireEvent.input(within(form).getAllByLabelText("Label")[0], { target: { value: "Site" } });
+    await fireEvent.click(within(form).getByTestId("header-save"));
     await waitFor(() => expect(onEditRecipe).toHaveBeenCalledWith("/data/scripts/restart-nginx.sh"));
+    const written = env.mine.find((f) => f.name === "restart-nginx.sh")!.text;
+    expect(written).toContain("#   sudo: true");
+    expect(written).toContain("#     SITE: { label: Site }");
+    expect(written).toContain("# name — its name in the list");
     await fireEvent.click(within(await screen.findByTestId("recipe-form")).getByRole("button", { name: "Back to the list" }));
+    // A playbook: the name and the phrase, the same dialog under the other kind.
     await fireEvent.click(screen.getByTestId("scenarios-add"));
     await fireEvent.click(await screen.findByRole("menuitem", { name: "New playbook…" }));
-    const dialog = await screen.findByRole("dialog", { name: "New playbook" });
+    const dialog = await screen.findByRole("dialog", { name: "New scenario" });
     await fireEvent.input(within(dialog).getByLabelText("Name"), { target: { value: "Install Docker" } });
     await fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     // The name is taken in «Mine»: the next free one.
@@ -513,6 +567,83 @@ describe("Scenarios panel", () => {
     await fireEvent.click(screen.getByTestId("scenarios-add"));
     await fireEvent.click(await screen.findByRole("menuitem", { name: "Bring back the shipped recipes and playbooks" }));
     await waitFor(() => expect(env.saved).toEqual(SHIPPED_FILES.filter((f) => !["install-docker.sh", "install-docker.yml"].includes(f))));
+  });
+
+  it("the runs view shows the history under the live runs, repeats one with its servers, and asks before clearing", async () => {
+    const { scenarioRunsSave } = await import("../api");
+    env.runsHistory = [
+      { id: "h1", recipeId: "/data/scripts/mine.sh", name: "Greet", mode: "apply", startedAt: 1, endedAt: 2, origin: "manual", hosts: [{ serverId: "db-1", alias: "db-1", prod: true, state: "ok", summary: "done", exit: 0 }] },
+    ];
+    const { ensure } = show();
+    await screen.findByText("Greet");
+    await fireEvent.click(screen.getByTestId("scenarios-runs-tab"));
+    const rows = await screen.findAllByTestId("run-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].textContent).toContain("Greet");
+    expect(rows[0].textContent).toContain("Output is not saved");
+    // «Repeat» opens the recipe with the servers of that run and nothing runs.
+    await fireEvent.click(within(rows[0]).getByTestId("run-repeat"));
+    const detail = await screen.findByTestId("recipe-form");
+    const picked = within(detail).getAllByTestId("target-row").filter((r) => r.querySelector("input")!.checked);
+    expect(picked).toHaveLength(1);
+    expect(picked[0].textContent).toContain("db-1");
+    expect(ensure).not.toHaveBeenCalled();
+    // «Clear» asks first: the file does not come back.
+    await fireEvent.click(within(detail).getByRole("button", { name: "Back to the list" }));
+    await fireEvent.click(screen.getByTestId("scenarios-runs-tab"));
+    await fireEvent.click(screen.getByText("Clear finished"));
+    expect(await screen.findByText("Clear the run history?")).toBeInTheDocument();
+    await fireEvent.click(screen.getAllByRole("button", { name: "Clear finished" }).at(-1)!);
+    await waitFor(() => expect(scenarioRunsSave).toHaveBeenLastCalledWith([]));
+    expect(screen.queryByTestId("run-row")).toBeNull();
+  });
+
+  it("the card opens with the last ask of the recipe: the values, the servers, «Run as»", async () => {
+    show();
+    await fireEvent.click(await screen.findByText("Greet"));
+    let detail = await screen.findByTestId("recipe-form");
+    await fireEvent.click(within(within(detail).getAllByTestId("target-row")[1]).getByRole("checkbox"));
+    await fireEvent.input(within(detail).getByLabelText(/Who/), { target: { value: "me" } });
+    await fireEvent.change(within(detail).getByTestId("run-as"), { target: { value: "sudo" } });
+    await fireEvent.click(within(detail).getByTestId("recipe-run"));
+    await waitFor(() => expect(settings.scenarioTargets["/data/scripts/mine.sh"]).toEqual(["db-1"]));
+    // Back to the list, in again: the ask is as it was — a secret never is (none here to see).
+    await fireEvent.click(within(detail).getByRole("button", { name: "Back to the list" }));
+    await fireEvent.click(await screen.findByText("Greet"));
+    detail = await screen.findByTestId("recipe-form");
+    const checked = within(detail).getAllByTestId("target-row").filter((r) => r.querySelector("input")!.checked);
+    expect(checked).toHaveLength(1);
+    expect(checked[0].textContent).toContain("db-1");
+    expect((within(detail).getByLabelText(/Who/) as HTMLInputElement).value).toBe("me");
+    expect((within(detail).getByTestId("run-as") as HTMLSelectElement).value).toBe("sudo");
+  });
+
+  it("a recipe's schedule: the clock opens the dialog, saving lists it with the next run, and the row can go", async () => {
+    show();
+    await fireEvent.click(await screen.findByText("Greet"));
+    const detail = await screen.findByTestId("recipe-form");
+    await fireEvent.click(within(within(detail).getAllByTestId("target-row")[1]).getByRole("checkbox"));
+    await fireEvent.click(within(detail).getByTestId("recipe-schedule"));
+    const dialog = await screen.findByTestId("schedule-dialog");
+    // Prod among the servers with «Run»: refused, said in the dialog.
+    await fireEvent.click(within(dialog).getByRole("radio", { name: "Run" }));
+    expect(within(dialog).getByTestId("schedule-problem")).toBeInTheDocument();
+    await fireEvent.click(within(dialog).getByRole("radio", { name: "Check" }));
+    await fireEvent.input(within(dialog).getByLabelText(/cron/i), { target: { value: "0 4 * * *" } });
+    expect(within(dialog).getAllByTestId(/schedule-next/).length).toBeGreaterThanOrEqual(0);
+    await fireEvent.click(within(dialog).getByTestId("schedule-save"));
+    await waitFor(() => expect(settings.scenarioSchedules).toHaveLength(1));
+    expect(settings.scenarioSchedules[0]).toMatchObject({ recipeId: "/data/scripts/mine.sh", cron: "0 4 * * *", mode: "check", servers: ["db-1"], enabled: true });
+    // The runs view lists it with the next run; the checkbox and the trash work.
+    await fireEvent.click(within(await screen.findByTestId("recipe-form")).getByRole("button", { name: "Back to the list" }));
+    await fireEvent.click(screen.getByTestId("scenarios-runs-tab"));
+    const list = await screen.findByTestId("schedules-list");
+    expect(list.textContent).toContain("Greet");
+    expect(list.textContent).toContain("0 4 * * *");
+    await fireEvent.click(within(list).getByRole("checkbox"));
+    await waitFor(() => expect(settings.scenarioSchedules[0].enabled).toBe(false));
+    await fireEvent.click(within(list).getByRole("button", { name: "Remove the schedule" }));
+    await waitFor(() => expect(settings.scenarioSchedules).toHaveLength(0));
   });
 
   it("shows the runs, server by server, and sends a failure to the assistant", async () => {

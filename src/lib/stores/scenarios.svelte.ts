@@ -29,11 +29,15 @@ import {
   recipeRun,
   recipeSave,
   recipesScan,
+  scenarioRunsLoad,
+  scenarioRunsSave,
   sftpCancel,
   sudoCheck,
   type Elevation,
   type RecipeScan,
+  type RunRecord,
 } from "../api";
+import { isProdServer } from "../ai/aiexec";
 import { diag, orNull, swallow, swallowed } from "../api/diag";
 import { REFUSAL_TITLE, sudoAnswer, triedNote, type SudoAnswer } from "../sudo/sudo";
 import { parentOf, joinPath } from "../files/fspath";
@@ -41,15 +45,18 @@ import { isPinned, togglePin, type ProjectBookmark } from "../scenarios/bookmark
 import { currentLocale, DEFAULT_LOCALE, isLocale, resolve, type MessageKey } from "../i18n";
 import { loadYaml, parseYaml } from "../pipeline/yamldoc";
 import { settings } from "../settings/settings.svelte";
+import { notifyError, notifySuccess } from "../stores/toasts.svelte";
 import { readPlaybook, readRequirements, installedCollections, type Playbook } from "../scenarios/ansibleplay";
 import { COLLECTOR_FILE, EVENTS_FILE, CATALOG_INVENTORY_FILE, carriedName } from "../scenarios/ansibleargv";
 import { emptyRun, feedRun, runEnded, type AnsibleRun } from "../scenarios/ansibleevents";
 import { parseIniInventory, parseInventoryJson, type Inventory } from "../scenarios/inventory";
 import { cfgInventory, inventoryCandidates, playbookCandidate, projectSigns, type ProjectKind } from "../scenarios/project";
 import { insideDir, projectEntries, projectKey } from "../scenarios/libtree";
+import { dueSchedules, minuteKey, resolveScheduleServers, scheduleProblem } from "../scenarios/schedules";
 import {
   foundProjects,
   isPlaybookFile,
+  itemName,
   libraryItems,
   restorePlan,
   seedPlan,
@@ -59,7 +66,7 @@ import {
   type SeedPlan,
   type Translate,
 } from "../scenarios/recipelib";
-import { checkVerdict, recipeScript, summaryLine, type RecipeMode } from "../scenarios/recipe";
+import { checkVerdict, recipeScript, summaryLine, withHeader, type RecipeMeta, type RecipeMode } from "../scenarios/recipe";
 import { lockedProviders, readProject, varFiles, type TfProject } from "../scenarios/tfproject";
 import { parsePlan, showArgv, type TfPlan } from "../scenarios/tfplan";
 import { SCAFFOLD_DIRS, scaffoldFiles } from "../scenarios/scaffold";
@@ -206,6 +213,25 @@ export async function saveRecipe(name: string, text: string, replace = false): P
   return path;
 }
 
+/**
+ * Rewrite the header of a recipe of "Mine" from its form; the body stays as it
+ * was (ADR 0092). The one place besides the seeding that may write over a file
+ * of "Mine" (`scenarios.guard`): a source folder is the user's, and is edited
+ * in the editor alone.
+ */
+export async function saveRecipeHeader(item: LibraryRecipe, meta: RecipeMeta): Promise<void> {
+  if (item.origin !== "own") throw new Error("not a recipe of Mine");
+  const header = withHeader(item.text, meta);
+  try {
+    await recipeSave(item.file, header, true);
+  } catch (e) {
+    diag.warn(SOURCE, "a recipe's description was not saved", { file: item.file, error: String(e) }, { code: "recipe-header" });
+    throw e;
+  }
+  diag.info(SOURCE, "a recipe's description was saved", { file: item.file });
+  await loadLibrary();
+}
+
 /** Delete a recipe or a playbook of the app's folder and read the library again. */
 export async function deleteRecipe(path: string): Promise<void> {
   await recipeDelete(path);
@@ -340,13 +366,14 @@ export interface RecipeRunRecord {
   startedAt: number;
   endedAt: number | null;
   stopping: boolean;
+  /** Where the run came from: the card, or a schedule (ADR 0094). */
+  origin: "manual" | "schedule";
+  /** False — a record of the history file (ADR 0093): how it ended, nothing live in it. */
+  live: boolean;
   hosts: RunHost[];
 }
 
 let runs = $state.raw<RecipeRunRecord[]>([]);
-
-/** The recipe runs of this app's life, newest first. */
-export const recipeRuns = (): RecipeRunRecord[] => runs;
 
 /** A host's run is over. */
 export const hostDone = (s: HostState): boolean => ["same", "change", "ok", "skipped", "failed", "stopped"].includes(s);
@@ -369,6 +396,9 @@ export interface RecipeRunSpec {
   servers: { server: ServerProfile; prod: boolean }[];
   mode: RecipeMode;
   elevation: Elevation;
+  /** A schedule's run (ADR 0094): recorded as such, its events carry the id. */
+  origin?: "manual" | "schedule";
+  scheduleId?: string;
   /** A sudo password typed for this run, kept only for it: given to a server's
    *  sudo only where its own — saved, or its login's — does not work (ADR 0073). */
   password: string | null;
@@ -471,6 +501,7 @@ async function runOnHost(runId: string, host: RunHost, spec: RecipeRunSpec, ensu
  */
 export async function startRecipeRun(spec: RecipeRunSpec, ensure: EnsureSession): Promise<string> {
   const id = crypto.randomUUID();
+  const origin = spec.origin ?? "manual";
   const record: RecipeRunRecord = {
     id,
     recipeId: spec.recipe.id,
@@ -479,6 +510,8 @@ export async function startRecipeRun(spec: RecipeRunSpec, ensure: EnsureSession)
     startedAt: Date.now(),
     endedAt: null,
     stopping: false,
+    origin,
+    live: true,
     hosts: spec.servers.map(({ server, prod }) => ({
       serverId: server.id,
       alias: server.alias,
@@ -492,21 +525,32 @@ export async function startRecipeRun(spec: RecipeRunSpec, ensure: EnsureSession)
     })),
   };
   runs = [record, ...runs];
-  diag.info(SOURCE, "recipe run started", { recipe: spec.name, mode: spec.mode, servers: spec.servers.length });
+  rememberAsk(spec);
+  diag.info(SOURCE, origin === "schedule" ? "scheduled recipe run started" : "recipe run started", {
+    recipe: spec.name,
+    mode: spec.mode,
+    servers: spec.servers.length,
+    origin,
+    schedule: spec.scheduleId ?? null,
+  });
   const queue = [...record.hosts];
   const worker = async () => {
     for (let h = queue.shift(); h; h = queue.shift()) await runOnHost(id, h, spec, ensure);
   };
-  void Promise.all(Array.from({ length: Math.min(PARALLEL, queue.length) }, worker)).then(() => {
+  void Promise.all(Array.from({ length: Math.min(PARALLEL, queue.length) }, worker)).then(async () => {
     const done = runOf(id);
     patchRun(id, (r) => ({ ...r, endedAt: Date.now() }));
     const failed = done?.hosts.filter((h) => h.state === "failed").length ?? 0;
-    diag[failed ? "warn" : "info"](SOURCE, failed ? "recipe run ended with failures" : "recipe run ended", {
+    diag[failed ? "warn" : "info"](SOURCE, origin === "schedule" ? "scheduled recipe run ended" : "recipe run ended", {
       recipe: spec.name,
       mode: spec.mode,
       servers: spec.servers.length,
       failed,
+      origin,
+      schedule: spec.scheduleId ?? null,
     });
+    await rememberRun(runOf(id));
+    notifyRunEnded(runOf(id));
   });
   return id;
 }
@@ -522,9 +566,187 @@ export function stopRecipeRun(id: string): void {
   }
 }
 
-/** Forget the finished runs. */
-export function clearRecipeRuns(): void {
+// ── The history of runs (ADR 0093) ────────────────────────────────────────────
+
+/** The most runs the history keeps (mirror of `scenarios::MAX_RUN_HISTORY`). */
+export const MAX_RUN_HISTORY = 200;
+
+let history = $state.raw<RunRecord[]>([]);
+let historyRead = false;
+
+/** A record of the history as the runs view shows it: like a live run with nothing live in it. */
+function historyRun(h: RunRecord): RecipeRunRecord {
+  return {
+    id: h.id,
+    recipeId: h.recipeId,
+    name: h.name,
+    mode: h.mode,
+    startedAt: h.startedAt,
+    endedAt: h.endedAt,
+    stopping: false,
+    origin: h.origin,
+    live: false,
+    hosts: h.hosts.map((x) => ({ ...x, state: x.state as HostState, sessionId: null, output: "", cancelId: "" })),
+  };
+}
+
+/** The recipe runs of this app's life and the launches before, newest first — a run this life already shows is not told twice. */
+export const recipeRuns = (): RecipeRunRecord[] => {
+  const liveIds = new Set(runs.map((r) => r.id));
+  return [...runs, ...history.filter((h) => !liveIds.has(h.id)).map(historyRun)];
+};
+
+/** The history file, read once — when the runs are first shown. Every window reads its own copy; nothing syncs live. */
+export async function loadRunHistory(): Promise<void> {
+  if (historyRead) return;
+  historyRead = true;
+  try {
+    history = await scenarioRunsLoad();
+  } catch (e) {
+    swallowed(SOURCE, "the run history was not read", e, "warn");
+  }
+}
+
+/** A finished run into the history file: what ran and how it ended, in one line per server — the output and the values are not kept. */
+async function rememberRun(run: RecipeRunRecord | null): Promise<void> {
+  if (!run) return;
+  const record: RunRecord = {
+    id: run.id,
+    recipeId: run.recipeId,
+    name: run.name,
+    mode: run.mode,
+    startedAt: run.startedAt,
+    endedAt: run.endedAt ?? Date.now(),
+    origin: run.origin,
+    hosts: run.hosts.map(({ serverId, alias, prod, state, summary, exit }) => ({ serverId, alias, prod, state, summary, exit })),
+  };
+  history = [record, ...history].slice(0, MAX_RUN_HISTORY);
+  try {
+    await scenarioRunsSave(history);
+    diag.info(SOURCE, "recipe run history was saved", { count: history.length });
+  } catch (e) {
+    diag.warn(SOURCE, "recipe run history could not be saved", { error: String(e) }, { code: "runs-history" });
+  }
+}
+
+/**
+ * Forget the finished runs and take the history file off the disk. The panel
+ * asks first: the file does not come back.
+ */
+export async function clearRecipeRuns(): Promise<void> {
   runs = runs.filter((r) => r.endedAt === null);
+  history = [];
+  try {
+    await scenarioRunsSave([]);
+  } catch (e) {
+    swallowed(SOURCE, "the run history was not cleared", e, "warn");
+  }
+}
+
+/** The run is over: one toast, its level by how it ended — and the journal keeps it (ADR 0093). */
+function notifyRunEnded(run: RecipeRunRecord | null): void {
+  if (!run) return;
+  const ok = run.hosts.filter((h) => h.state === "ok" || h.state === "same" || h.state === "change" || h.state === "skipped").length;
+  const failed = run.hosts.filter((h) => h.state === "failed").length;
+  const said = resolve(currentLocale(), "scenarios.runs.doneToast", { ok, failed });
+  if (failed > 0) notifyError(said, { source: "scenarios" });
+  else notifySuccess(said, { source: "scenarios" });
+}
+
+// ── What a run is remembered by (ADR 0093) ───────────────────────────────────
+
+/** `rec` with `key` set to `value`, the newest kept: at most `max` entries. */
+function keepLast<T>(rec: Record<string, T>, key: string, value: T, max: number): Record<string, T> {
+  const next = { ...rec };
+  delete next[key];
+  next[key] = value;
+  const keys = Object.keys(next);
+  if (keys.length > max) for (const k of keys.slice(0, keys.length - max)) delete next[k];
+  return next;
+}
+
+/**
+ * What the run was asked with, for the next one: the values — a secret never —
+ * the servers and «Run as». The card of the recipe opens with them.
+ */
+function rememberAsk(spec: RecipeRunSpec): void {
+  const meta = spec.recipe.meta;
+  if (!meta) return;
+  const values: Record<string, string> = {};
+  for (const p of meta.params) {
+    if (p.type === "secret") continue;
+    const v = spec.values[p.name] ?? "";
+    if (v !== "") values[p.name] = v.slice(0, 512);
+  }
+  settings.scenarioValues = keepLast(settings.scenarioValues, spec.recipe.id, values, 200);
+  settings.scenarioTargets = keepLast(settings.scenarioTargets, spec.recipe.id, spec.servers.map((s) => s.server.id), 200);
+  // A sudo password is nobody's to remember: the last «Run as» keeps plain sudo.
+  const as = spec.elevation === "sudoPassword" ? "sudo" : spec.elevation;
+  settings.scenarioElevation = keepLast(settings.scenarioElevation, spec.recipe.id, as, 200);
+}
+
+// ── Opening a recipe with targets picked (ADR 0093) ──────────────────────────
+
+let pickRequest = $state.raw<{ seq: number; at: number; recipeId: string; serverIds: string[] } | null>(null);
+
+/**
+ * Ask the panel to show a recipe with servers picked — from ⌘K, a quick
+ * scenario of a row, or «Repeat» of a run. Nothing is run: the card's own
+ * questions stand.
+ */
+export function requestRecipePick(recipeId: string, serverIds: readonly string[]): void {
+  pickRequest = { seq: (pickRequest?.seq ?? 0) + 1, at: Date.now(), recipeId, serverIds: [...serverIds] };
+}
+
+/** The pending ask, consumed by the panel; `seq` grows with every ask, `at` says when — a panel born later than the ask leaves it alone. */
+export const recipePickRequest = (): { seq: number; at: number; recipeId: string; serverIds: string[] } | null => pickRequest;
+
+// ── Schedules (ADR 0094) ──────────────────────────────────────────────────────
+
+/** The minute each schedule last ran on, so one minute never starts one twice. */
+let scheduleFired = $state.raw<ReadonlyMap<string, number>>(new Map());
+
+/**
+ * The schedules whose minute came (ADR 0094): the page calls this once a
+ * minute, the main window alone. Everything is re-checked before a run — a
+ * server that became prod, a recipe gone or broken switches the schedule off
+ * with the reason said, a warn written; a missed minute is not caught up.
+ */
+export async function tickSchedules(now: Date, catalog: readonly ServerProfile[], ensure: EnsureSession): Promise<void> {
+  const fired = new Map(scheduleFired);
+  const due = dueSchedules(settings.scenarioSchedules, now, scheduleFired);
+  // Prod is what the run flow says it is — the flag or the tag (aiexec).
+  const flags = catalog.map((x) => ({ id: x.id, prod: isProdServer(x) }));
+  for (const s of due) {
+    fired.set(s.id, minuteKey(now));
+    const recipe = items.find((r): r is LibraryRecipe => r.id === s.recipeId && r.kind === "recipe") ?? null;
+    const servers = resolveScheduleServers(s, flags);
+    const why = scheduleProblem(recipe, servers, s.mode, s.elevation);
+    if (why !== null) {
+      settings.scenarioSchedules = settings.scenarioSchedules.map((x) => (x.id === s.id ? { ...x, enabled: false, offWhy: why } : x));
+      diag.warn(SOURCE, "a scheduled recipe run was skipped", { schedule: s.id, recipe: s.recipeId, why }, { code: "schedule-skipped" });
+      continue;
+    }
+    const values: Record<string, string> = settings.scenarioValues[s.recipeId] ?? {};
+    await startRecipeRun(
+      {
+        recipe: recipe!,
+        name: itemName(recipe!),
+        values,
+        servers: servers.flatMap((x) => {
+          const server = catalog.find((c) => c.id === x.id);
+          return server ? [{ server, prod: x.prod }] : [];
+        }),
+        mode: s.mode,
+        elevation: s.elevation,
+        password: null,
+        origin: "schedule",
+        scheduleId: s.id,
+      },
+      ensure,
+    );
+  }
+  scheduleFired = fired;
 }
 
 // ── An Ansible project ────────────────────────────────────────────────────────

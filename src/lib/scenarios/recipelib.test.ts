@@ -94,7 +94,13 @@ describe("what ships with the app", () => {
         expect(p.label).toBe(resolve(lang, `scenarios.builtin.${n}.${p.name}` as MessageKey));
         if (raw.meta.params[i].hint) expect(p.hint).toBe(resolve(lang, `scenarios.builtin.${n}.${p.name}.hint` as MessageKey));
         // What the run is given stays the build's.
-        expect([p.name, p.type, p.default, p.required]).toEqual([raw.meta.params[i].name, raw.meta.params[i].type, raw.meta.params[i].default, raw.meta.params[i].required]);
+        expect([p.name, p.type, p.default, p.required, p.options]).toEqual([
+          raw.meta.params[i].name,
+          raw.meta.params[i].type,
+          raw.meta.params[i].default,
+          raw.meta.params[i].required,
+          raw.meta.params[i].options,
+        ]);
       }
       expect(body(text)).toEqual(body(shippedText(file)));
     }

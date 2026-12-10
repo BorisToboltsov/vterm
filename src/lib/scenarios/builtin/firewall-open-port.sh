@@ -7,7 +7,7 @@
 #   check: true
 #   params:
 #     PORT: { label: Port, required: true, hint: 443 }
-#     PROTO: { label: Protocol, default: tcp, hint: tcp or udp }
+#     PROTO: { label: Protocol, type: choice, options: [tcp, udp], default: tcp }
 set -eu
 
 case "$PORT" in "" | *[!0-9]*) echo "not a port: $PORT" >&2; exit 3 ;; esac

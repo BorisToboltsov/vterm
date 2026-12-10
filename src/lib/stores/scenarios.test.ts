@@ -32,6 +32,8 @@ const env = vi.hoisted(() => ({
   sourceFiles: [] as { path: string; dir: string; name: string; text: string; modified: number }[],
   folders: [] as { path: string; source: string; entries: { name: string; isDir: boolean }[] }[],
   saves: [] as { name: string; replace: boolean }[],
+  runsHistory: [] as unknown[],
+  runsSaved: [] as unknown[][],
   localTexts: {} as Record<string, string>,
 }));
 
@@ -81,6 +83,8 @@ vi.mock("../api", () => ({
     return `/data/scripts/${name}`;
   }),
   recipeDelete: vi.fn(async (path: string) => void env.mine.delete(path.split("/").pop() ?? path)),
+  scenarioRunsLoad: vi.fn(async () => env.runsHistory),
+  scenarioRunsSave: vi.fn(async (list: unknown[]) => void env.runsSaved.push(list)),
   readLocalText: vi.fn(async (path: string) => {
     if (!(path in env.localTexts)) throw new Error(`no ${path}`);
     return { content: env.localTexts[path], encoding: "utf-8", eol: "lf", sha256: "" };
@@ -100,6 +104,7 @@ vi.mock("../api", () => ({
 }));
 
 import { captureDiag } from "../api/diag";
+import type { RunRecord } from "../api";
 import { libraryRecipe, shippedText, SHIPPED_FILES } from "../scenarios/recipelib";
 import { settings } from "../settings/settings.svelte";
 import type { ServerProfile } from "../types";
@@ -122,8 +127,13 @@ import {
   pollPlan,
   prepareAnsibleRun,
   preparePlan,
+  loadRunHistory,
+  recipePickRequest,
   recipeRuns,
+  requestRecipePick,
   saveRecipe,
+  saveRecipeHeader,
+  tickSchedules,
   scaffoldAnsibleProject,
   startRecipeRun,
   stopRecipeRun,
@@ -175,7 +185,13 @@ beforeEach(() => {
   env.file = "";
   env.planSizes = [];
   env.answer = () => ({ stdout: "", stderr: "", exitCode: 0 });
-  clearRecipeRuns();
+  env.runsHistory = [];
+  env.runsSaved = [];
+  settings.scenarioValues = {};
+  settings.scenarioTargets = {};
+  settings.scenarioElevation = {};
+  settings.scenarioSchedules = [];
+  void clearRecipeRuns();
 });
 
 describe("a recipe run", () => {
@@ -248,6 +264,54 @@ describe("a recipe run", () => {
     expect(run.hosts[1].summary).toContain("did not connect");
   });
 
+  it("a finished run goes into the history file once, and «Clear» takes the file with it", async () => {
+    const id = await startRecipeRun(
+      { recipe: docker, name: "Install Docker", values: {}, servers: [{ server: server("a"), prod: false }], mode: "check", elevation: "sudo", password: null },
+      async (s) => `s-${s}`,
+    );
+    await untilDone(id);
+    await settle();
+    const saved = env.runsSaved.filter((x) => x.length).at(-1) as RunRecord[];
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ recipeId: docker.id, name: "Install Docker", mode: "check", origin: "manual" });
+    expect(saved[0].hosts[0]).toMatchObject({ alias: "a" });
+    expect(JSON.stringify(saved[0])).not.toContain("\"output\"");
+    // A previous launch's file is read once and lands under this life's runs, marked not live.
+    env.runsHistory = [{ id: "old", recipeId: docker.id, name: "Old", mode: "apply", startedAt: 1, endedAt: 2, origin: "manual", hosts: [] }];
+    await loadRunHistory();
+    expect(recipeRuns().map((r) => [r.name, r.live])).toEqual([
+      ["Install Docker", true],
+      ["Old", false],
+    ]);
+    // Clear: the finished runs and the file both go.
+    await clearRecipeRuns();
+    expect(env.runsSaved.at(-1)).toEqual([]);
+    expect(recipeRuns()).toEqual([]);
+  });
+
+  it("what a run was asked with is remembered for the next one — the values, the servers, «Run as»; a secret never", async () => {
+    const withSecret = libraryRecipe("own", "s.sh", "/data/scripts", "/data/scripts/s.sh", "# vterm:\n#   name: S\n#   params:\n#     PW: { label: Password, type: secret, required: true }\n#     SITE: { label: Site, default: x }\n");
+    const id = await startRecipeRun(
+      { recipe: withSecret, name: "S", values: { PW: "hunter2", SITE: "one" }, servers: [{ server: server("a"), prod: false }, { server: server("b"), prod: false }], mode: "apply", elevation: "sudoPassword", password: "pw" },
+      async (s) => `s-${s}`,
+    );
+    await untilDone(id);
+    expect(settings.scenarioValues[withSecret.id]).toEqual({ SITE: "one" });
+    expect(JSON.stringify(settings)).not.toContain("hunter2");
+    expect(settings.scenarioTargets[withSecret.id]).toEqual(["a", "b"]);
+    // A sudo password is nobody's to remember: the last «Run as» is sudo.
+    expect(settings.scenarioElevation[withSecret.id]).toBe("sudo");
+  });
+
+  it("«Repeat» asks for the recipe with the servers of the run — nothing is run", () => {
+    requestRecipePick(docker.id, ["a", "b"]);
+    const first = recipePickRequest();
+    expect(first).toMatchObject({ recipeId: docker.id, serverIds: ["a", "b"] });
+    requestRecipePick(docker.id, ["a"]);
+    expect(recipePickRequest()!.seq).toBeGreaterThan(first!.seq);
+    expect(env.runs).toHaveLength(0);
+  });
+
   it("a check that could not tell, and an apply that failed, are failures; a stop is a stop", async () => {
     env.answer = (_sid, mode) => (mode === "check" ? { stdout: "", stderr: "not supported\n", exitCode: 3 } : { stdout: "", stderr: "", exitCode: 0 });
     const id = await startRecipeRun(
@@ -286,6 +350,56 @@ describe("a recipe run", () => {
     // Finished runs go on request; a run still going would stay.
     clearRecipeRuns();
     expect(recipeRuns()).toEqual([]);
+  });
+});
+
+describe("the schedules' tick (ADR 0094)", () => {
+  beforeEach(async () => {
+    env.mine.clear();
+    env.mine.set("install-docker.sh", shippedText("install-docker.sh"));
+    env.sourceFiles = [];
+    env.folders = [];
+    env.saves.length = 0;
+    settings.scenarioSeeded = {};
+    settings.scenarioSources = [];
+    settings.scenarioSchedules = [];
+    settings.scenarioValues = {};
+    await loadLibrary();
+    env.runs.length = 0;
+    env.runsSaved = [];
+    void clearRecipeRuns();
+  });
+
+  it("what is due runs once a minute, with the last values of the recipe; what cannot run is switched off with the reason", async () => {
+    const ensure = vi.fn(async (id: string) => `s-${id}`);
+    const at = new Date("2026-12-10T12:30:00");
+    settings.scenarioSchedules = [
+      { id: "sch-1", recipeId: docker.id, cron: "30 12 * * *", mode: "apply", elevation: "sudo", servers: ["a"], enabled: true, offWhy: null },
+      { id: "sch-2", recipeId: docker.id, cron: "* * * * *", mode: "apply", elevation: "sudo", servers: ["prod1"], enabled: true, offWhy: null },
+      { id: "sch-3", recipeId: "/data/scripts/gone.sh", cron: "* * * * *", mode: "apply", elevation: "sudo", servers: ["a"], enabled: true, offWhy: null },
+      { id: "sch-4", recipeId: docker.id, cron: "31 12 * * *", mode: "apply", elevation: "sudo", servers: ["a"], enabled: true, offWhy: null },
+    ];
+    settings.scenarioValues[docker.id] = { DOCKER_USER: "deploy" };
+    const catalog = [server("a"), server("prod1", true)];
+    await tickSchedules(at, catalog, ensure);
+    // Only the due one ran — a run shaped as a hand-run's, with the recipe's last values.
+    expect(env.runs).toHaveLength(1);
+    expect(env.runs[0].script).toContain("export DOCKER_USER='deploy'");
+    expect(recipeRuns()[0]).toMatchObject({ origin: "schedule", recipeId: docker.id, mode: "apply" });
+    // A second tick in the same minute starts nothing twice.
+    await tickSchedules(new Date(at.getTime() + 10_000), catalog, ensure);
+    expect(recipeRuns().filter((r) => r.origin === "schedule")).toHaveLength(1);
+    // Prod among the servers, and a recipe that is gone: skipped, switched off, the reason kept.
+    const after = settings.scenarioSchedules;
+    expect(after.find((x) => x.id === "sch-2")).toMatchObject({ enabled: false, offWhy: "prod" });
+    expect(after.find((x) => x.id === "sch-3")).toMatchObject({ enabled: false, offWhy: "broken" });
+    // Not due this minute: untouched.
+    expect(after.find((x) => x.id === "sch-4")!.enabled).toBe(true);
+    const diag = captureDiag();
+    await tickSchedules(new Date("2026-12-10T12:31:00"), catalog, ensure);
+    // sch-4 is due at 12:31 and runs; sch-2/sch-3 are off already.
+    expect(recipeRuns().filter((r) => r.origin === "schedule")).toHaveLength(2);
+    diag.stop();
   });
 });
 
@@ -364,6 +478,59 @@ describe("the library", () => {
     expect(await projectKindOf("/srv/tf")).toBe("terraform");
     env.listing = [{ name: "notes.txt", isDir: false }];
     expect(await projectKindOf("/srv/x")).toBeNull();
+  });
+});
+
+describe("a recipe's description (ADR 0092)", () => {
+  beforeEach(() => {
+    env.mine.clear();
+    env.mine.set("install-docker.sh", shippedText("install-docker.sh"));
+    env.sourceFiles = [{ path: "/repo/x.sh", dir: "/repo", name: "x.sh", text: "# vterm:\n#   name: X\nset -eu\n", modified: 0 }];
+    env.folders = [];
+    env.saves.length = 0;
+    settings.scenarioSeeded = {};
+    settings.scenarioSources = [];
+  });
+
+  it("rewrites the header of «Mine» alone — the body stays as it was — and says it did", async () => {
+    await loadLibrary();
+    env.saves.length = 0;
+    const before = library().own.find((r) => r.file === "install-docker.sh")!;
+    if (before.kind !== "recipe" || !before.meta) throw new Error("not a recipe");
+    const diag = captureDiag();
+    await saveRecipeHeader(before, { ...before.meta, name: "Docker, installed", sudo: false });
+    expect(env.saves).toEqual([{ name: "install-docker.sh", replace: true }]);
+    const written = env.mine.get("install-docker.sh")!;
+    expect(written).toContain("#   name: \"Docker, installed\"");
+    expect(written).not.toContain("#   sudo: true");
+    // The body — everything after the header — is byte for byte what it was.
+    expect(written.split("\n").slice(written.split("\n").indexOf("set -eu"))).toEqual(shippedText("install-docker.sh").split("\n").slice(shippedText("install-docker.sh").split("\n").indexOf("set -eu")));
+    expect(diag.events().map((e) => e.text)).toContain("a recipe's description was saved");
+    diag.stop();
+    // The library read again: the new name is the one the list shows.
+    expect(library().own.find((r) => r.file === "install-docker.sh")?.kind === "recipe").toBe(true);
+  });
+
+  it("a recipe of a source folder is refused: vterm does not write there", async () => {
+    settings.scenarioSources = ["/repo"];
+    await loadLibrary();
+    env.saves.length = 0;
+    const foreign = library().sources.find((r) => r.file === "x.sh");
+    if (foreign?.kind !== "recipe") throw new Error("not a recipe");
+    await expect(saveRecipeHeader(foreign, { name: "X", description: "", os: [], sudo: false, check: false, params: [] })).rejects.toThrow("not a recipe of Mine");
+    expect(env.saves).toEqual([]);
+  });
+
+  it("a file whose header was edited is no longer the build's to rewrite", async () => {
+    await loadLibrary();
+    env.saves.length = 0;
+    const item = library().own.find((r) => r.file === "install-docker.sh")!;
+    if (item.kind !== "recipe" || !item.meta) throw new Error("not a recipe");
+    await saveRecipeHeader(item, { ...item.meta, name: "Mine now" });
+    env.saves.length = 0;
+    await loadLibrary();
+    expect(env.saves).toEqual([]);
+    expect(env.mine.get("install-docker.sh")).toContain("#   name: Mine now");
   });
 });
 

@@ -559,6 +559,108 @@ pub fn project_delete(root: String) -> AppResult<()> {
     Ok(())
 }
 
+// ── The history of recipe runs (ADR 0093) ─────────────────────────────────────
+
+/// The most runs the history keeps, the most hosts one record may name, and
+/// the longest a host's line of answer may be.
+pub const MAX_RUN_HISTORY: usize = 200;
+pub const MAX_RUN_HOSTS: usize = 500;
+pub const MAX_RUN_SUMMARY: usize = 160;
+/// The largest the history file may grow to: past it the write is refused with
+/// the reason, not truncated.
+const MAX_RUNS_BYTES: usize = 1024 * 1024;
+
+/// One host of a run the history keeps: how it ended, told by one line — its
+/// output is never written (the file lives in the app's data and travels with
+/// a backup).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunHostRecord {
+    pub server_id: String,
+    pub alias: String,
+    pub prod: bool,
+    pub state: String,
+    pub summary: String,
+    pub exit: Option<i32>,
+}
+
+/// One run of the history: what ran, where, when and how it ended — the values
+/// of the parameters and the output of the servers are not kept.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRecord {
+    pub id: String,
+    pub recipe_id: String,
+    pub name: String,
+    pub mode: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+    /// `manual`, or `schedule` (ADR 0094).
+    pub origin: String,
+    pub hosts: Vec<RunHostRecord>,
+}
+
+/// `s` cut to its first `max` characters — never inside one.
+fn cut_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// The history as it may be stored: within its counts, every line of answer
+/// cut to its size. Nothing else is touched — the fields the window sends are
+/// the fields the window shows.
+pub fn sanitize_runs(runs: Vec<RunRecord>) -> Vec<RunRecord> {
+    runs.into_iter()
+        .take(MAX_RUN_HISTORY)
+        .map(|mut r| {
+            r.hosts.truncate(MAX_RUN_HOSTS);
+            for h in &mut r.hosts {
+                h.summary = cut_chars(&h.summary, MAX_RUN_SUMMARY);
+            }
+            r
+        })
+        .collect()
+}
+
+/// The history as bytes, or why it cannot be written: past its size limit the
+/// write is refused with the reason, not truncated.
+fn encoded_runs(runs: &[RunRecord]) -> AppResult<Vec<u8>> {
+    let bytes = serde_json::to_vec(runs)
+        .map_err(|e| AppError::Message(format!("serialize the run history: {e}")))?;
+    if bytes.len() > MAX_RUNS_BYTES {
+        return Err(AppError::Message(format!(
+            "the run history is larger than {} KB",
+            MAX_RUNS_BYTES / 1024
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Read the run history of the launches before. A file that does not parse is
+/// quarantined by the store, never shown as "nothing ever ran".
+#[tauri::command]
+pub fn scenario_runs_load() -> AppResult<Vec<RunRecord>> {
+    Ok(crate::store::load_scenario_runs())
+}
+
+/// Write the run history whole and atomically; empty, its file is taken off
+/// the disk (the user cleared it). Past its size limit the write is refused.
+#[tauri::command]
+pub fn scenario_runs_save(runs: Vec<RunRecord>) -> AppResult<()> {
+    let runs = sanitize_runs(runs);
+    if runs.is_empty() {
+        crate::store::remove_scenario_runs();
+        return Ok(());
+    }
+    let bytes = encoded_runs(&runs)?;
+    crate::store::write_scenario_runs(&bytes)?;
+    tracing::debug!(
+        source = "scenarios",
+        runs = runs.len(),
+        "the run history was saved"
+    );
+    Ok(())
+}
+
 // ── How a recipe reaches a server ─────────────────────────────────────────────
 
 /// Who a recipe runs as.
@@ -1311,5 +1413,108 @@ mod tests {
             line.starts_with("'env' 'ANSIBLE_NOCOLOR=1' 'NO_COLOR=1'"),
             "{line}"
         );
+    }
+
+    fn run_record(id: &str, hosts: usize) -> RunRecord {
+        RunRecord {
+            id: id.into(),
+            recipe_id: "/data/scripts/x.sh".into(),
+            name: "X".into(),
+            mode: "apply".into(),
+            started_at: 1000,
+            ended_at: 2000,
+            origin: "manual".into(),
+            hosts: (0..hosts)
+                .map(|i| RunHostRecord {
+                    server_id: format!("s-{i}"),
+                    alias: format!("srv{i}"),
+                    prod: i == 0,
+                    state: "ok".into(),
+                    summary: format!("done {i}"),
+                    exit: Some(0),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_run_history_round_trips_and_keeps_within_its_limits() {
+        // Write and read as the store does, on a temp path — not the user's
+        // config folder.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scenario-runs.json");
+        let runs = vec![run_record("a", 2)];
+        let bytes = encoded_runs(&runs).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let back: Vec<RunRecord> = crate::store::read_store_for_test(&path);
+        assert_eq!(back, runs);
+        // No output and no parameter values ever ride a record: the fields are
+        // what they are, and the serializer writes them all.
+        let json = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(json.contains("\"summary\":\"done 1\""));
+        assert!(!json.contains("output"));
+        assert!(!json.contains("values"));
+        // The counts: 201 runs become 200, 501 hosts become 500, a line of
+        // answer is cut to 160 characters — never inside one.
+        let many = sanitize_runs(
+            (0..MAX_RUN_HISTORY + 1)
+                .map(|i| run_record(&format!("r{i}"), 1))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(many.len(), MAX_RUN_HISTORY);
+        let mut long = run_record("long", 1);
+        long.hosts[0].summary = "у".repeat(MAX_RUN_SUMMARY + 10);
+        let cut = sanitize_runs(vec![long]);
+        assert_eq!(cut[0].hosts[0].summary.chars().count(), MAX_RUN_SUMMARY);
+        let wide = sanitize_runs(vec![run_record("wide", MAX_RUN_HOSTS + 1)]);
+        assert_eq!(wide[0].hosts.len(), MAX_RUN_HOSTS);
+    }
+
+    #[test]
+    fn a_run_history_file_with_garbage_is_quarantined_not_shown_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scenario-runs.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        let back: Vec<RunRecord> = crate::store::read_store_for_test(&path);
+        assert!(back.is_empty());
+        // The unreadable file was moved aside, not deleted: same folder, corrupt name.
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            left.iter()
+                .any(|n| n.starts_with("scenario-runs.json.corrupt-")),
+            "{left:?}"
+        );
+    }
+
+    #[test]
+    fn a_run_history_past_its_size_is_refused_with_the_reason() {
+        // The summary limit alone keeps any honest history small; a refusal
+        // needs the fields stuffed past a megabyte.
+        let fat = |id: &str| RunRecord {
+            id: id.into(),
+            recipe_id: "x".into(),
+            name: "x".repeat(MAX_RUN_SUMMARY),
+            mode: "check".into(),
+            started_at: 0,
+            ended_at: 0,
+            origin: "manual".into(),
+            hosts: (0..MAX_RUN_HOSTS)
+                .map(|_| RunHostRecord {
+                    server_id: "s".into(),
+                    alias: "а".repeat(MAX_RUN_SUMMARY),
+                    prod: false,
+                    state: "ok".into(),
+                    summary: "д".repeat(MAX_RUN_SUMMARY),
+                    exit: Some(0),
+                })
+                .collect(),
+        };
+        let huge: Vec<RunRecord> = (0..10).map(|i| fat(&format!("big{i}"))).collect();
+        let err = encoded_runs(&sanitize_runs(huge)).unwrap_err();
+        assert!(format!("{err}").contains("larger than"), "{err}");
     }
 }

@@ -4,11 +4,18 @@ import {
   isPinned,
   MAX_LIB_FOLDERS,
   MAX_LIB_MEMBERS,
+  MAX_QUICK_RECIPES,
+  MAX_SCHEDULES,
   MAX_SOURCES,
   sanitizeBookmarks,
   sanitizeFolders,
   sanitizeMembers,
+  sanitizeQuickRecipes,
+  sanitizeScenarioElevation,
   sanitizeScenarioTab,
+  sanitizeScenarioTargets,
+  sanitizeScenarioValues,
+  sanitizeSchedules,
   sanitizeSeeded,
   sanitizeSources,
   togglePin,
@@ -126,5 +133,45 @@ describe("what the Scenarios panel remembers", () => {
     expect(sanitizeMembers("nope", folders)).toEqual({});
     const many = Object.fromEntries(Array.from({ length: 2100 }, (_, i) => [`item:/f${i}.sh`, "work"]));
     expect(Object.keys(sanitizeMembers(many, folders))).toHaveLength(MAX_LIB_MEMBERS);
+  });
+});
+
+describe("what a run is remembered by (ADR 0093)", () => {
+  it("the last values: plain strings within their size, the rest dropped", () => {
+    expect(sanitizeScenarioValues("nope")).toEqual({});
+    expect(sanitizeScenarioValues({ r1: { A: "1", B: 2, C: "x".repeat(513) } })).toEqual({ r1: { A: "1" } });
+    const many = Object.fromEntries(Array.from({ length: 210 }, (_, i) => [`r${i}`, { A: "1" }]));
+    expect(Object.keys(sanitizeScenarioValues(many))).toHaveLength(200);
+    const params = Object.fromEntries(Array.from({ length: 45 }, (_, i) => [`P${i}`, "1"]));
+    expect(Object.keys(sanitizeScenarioValues({ r: params }).r)).toHaveLength(40);
+  });
+
+  it("the last servers and «Run as»", () => {
+    expect(sanitizeScenarioTargets({ r: ["a", 2, "", "b"] })).toEqual({ r: ["a", "b"] });
+    expect(sanitizeScenarioTargets({ r: Array.from({ length: 120 }, (_, i) => `s${i}`) }).r).toHaveLength(100);
+    expect(sanitizeScenarioElevation({ r: "sudo", r2: "user", r3: "sudoPassword", r4: 1 })).toEqual({ r: "sudo", r2: "user" });
+  });
+
+  it("the quick scenarios of a row: ids, at most ten, empty rows dropped", () => {
+    expect(sanitizeQuickRecipes({ "server:s1": ["r1", 2, "r2"], "folder:/p": [] })).toEqual({ "server:s1": ["r1", "r2"] });
+    expect(sanitizeQuickRecipes({ r: Array.from({ length: 15 }, (_, i) => `rec${i}`) }).r).toHaveLength(MAX_QUICK_RECIPES);
+  });
+});
+
+describe("schedules (ADR 0094)", () => {
+  it("whole records within their size, a password elevation never", () => {
+    expect(sanitizeSchedules("nope")).toEqual([]);
+    const good = { id: "sch-1", recipeId: "/data/scripts/x.sh", cron: "0 4 * * *", mode: "apply", elevation: "sudo", servers: ["a", "b"], enabled: true, offWhy: null };
+    expect(sanitizeSchedules([good, good])).toEqual([good, good]);
+    expect(sanitizeSchedules([{ ...good, id: "", }])).toEqual([]);
+    expect(sanitizeSchedules([{ ...good, recipeId: "" }])).toEqual([]);
+    expect(sanitizeSchedules([{ ...good, cron: "" }])).toEqual([]);
+    expect(sanitizeSchedules([{ ...good, mode: "whatever" }]).at(-1)!.mode).toBe("apply");
+    expect(sanitizeSchedules([{ ...good, elevation: "sudoPassword" }]).at(-1)!.elevation).toBe("user");
+    expect(sanitizeSchedules([{ ...good, servers: [1, "a", null] }]).at(-1)!.servers).toEqual(["a"]);
+    expect(sanitizeSchedules([{ ...good, enabled: "yes", offWhy: "prod" }]).at(-1)).toMatchObject({ enabled: false, offWhy: "prod" });
+    expect(sanitizeSchedules([{ ...good, offWhy: "x".repeat(300) }]).at(-1)!.offWhy).toHaveLength(200);
+    const many = Array.from({ length: MAX_SCHEDULES + 3 }, (_, i) => ({ ...good, id: `s${i}` }));
+    expect(sanitizeSchedules(many)).toHaveLength(MAX_SCHEDULES);
   });
 });
