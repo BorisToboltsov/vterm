@@ -34,6 +34,11 @@
   --color-rail-4: #67d5e0;
   --color-rail-5: #f2707a;
   --color-rail-6: #d586bd;
+  /* The paint of an edited cell of a database grid (ADR 0090): the tint it is
+     filled with and the solid colour of its stripe. `editedPaint` overrides
+     them per theme; these are Deep Well's, for the first paint. */
+  --color-edited: #2f4362;
+  --color-edited-mark: #7db3ff;
 
   /* Type scale (Phase 44). Names the two sizes the UI was already using as 328
      hand-written `text-[10px]`/`text-[11px]` literals, so the choice between them

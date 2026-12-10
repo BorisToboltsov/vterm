@@ -2,7 +2,7 @@
 // (background/foreground/cursor + 16 ANSI colors) and a small UI palette that
 // drives the surrounding chrome via CSS custom properties (see app.css @theme).
 
-import { colorDistance, mixHex, readableOn } from "./colormix";
+import { colorDistance, contrastRatio, deltaE, mixHex, readableOn } from "./colormix";
 
 export interface TerminalTheme {
   background: string;
@@ -917,6 +917,53 @@ export function applyRailPalette(terminal: TerminalTheme, ui: UiPalette): void {
   railPalette(terminal, ui).forEach((c, i) => root.setProperty(`--color-rail-${i}`, c));
 }
 
+/** How far the tint of an edited cell must stand from the panel to be read at a glance: CIE76 ΔE. */
+export const EDIT_VISIBLE = 22;
+
+/** What an edited cell of a database grid is painted with (ADR 0090). */
+export interface EditedPaint {
+  /** The fill: the accent over the panel, as far from the panel as the theme's text allows. */
+  tint: string;
+  /** The solid colour of the stripe at the cell's left — the mark where the tint cannot carry the edit alone. */
+  mark: string;
+  /** How far the tint stands from the panel (CIE76 ΔE; `EDIT_VISIBLE` — seen at a glance). */
+  dE: number;
+  /** The text's contrast ratio on the tint. */
+  text: number;
+}
+
+/**
+ * The paint of an edited cell (ADR 0090): the accent at a fixed 15 % differed
+ * from the panel by ΔE 4–18 — invisible on C64 — and a denser share took the
+ * text of several themes under AA. So the tint is picked per theme: the accent
+ * moved toward the text and mixed into the panel, the first mix that stands
+ * ΔE 22 away while the text keeps its contrast (AA, or what the 15 % share of
+ * today already left it) wins; a theme whose text allows no such mix keeps a
+ * weak tint and lets the stripe carry the edit. The stripe is the accent
+ * itself, moved toward the text just far enough to read 3:1 on both panels.
+ */
+export function editedPaint(ui: UiPalette): EditedPaint {
+  const reads = (x: string) => Math.min(contrastRatio(x, ui.panel) ?? 0, contrastRatio(x, ui.panelAlt) ?? 0) >= 3;
+  let mark = ui.accent;
+  for (let p = 0; p <= 100 && !reads(mark); p += 5) mark = mixHex(ui.accent, ui.text, p);
+  // The least the text keeps on the tint: AA — unless today's 15 % share of the accent already takes it under (Solarized Light), and then no worse than today.
+  const floor = Math.min(4.5, contrastRatio(ui.text, mixHex(ui.panel, ui.accent, 15)) ?? 4.5);
+  let best: EditedPaint | null = null;
+  for (let toward = 0; toward <= 100; toward += 5) {
+    const c = mixHex(ui.accent, ui.text, toward);
+    for (let alpha = 15; alpha <= 70; alpha += 5) {
+      const tint = mixHex(ui.panel, c, alpha);
+      const text = contrastRatio(ui.text, tint) ?? 0;
+      if (text < floor) break;
+      const d = deltaE(tint, ui.panel);
+      const next = { tint, mark, dE: d, text };
+      if (!best || d > best.dE + 0.5) best = next;
+      if (d >= EDIT_VISIBLE) return next;
+    }
+  }
+  return best ?? { tint: ui.panel, mark, dE: 0, text: contrastRatio(ui.text, ui.panel) ?? 1 };
+}
+
 /**
  * Apply a UI palette to the document by overriding Tailwind's `--color-*` tokens.
  * `light` selects the status-trio defaults (see `statusPalette`) and comes from the
@@ -937,4 +984,8 @@ export function applyUiPalette(ui: UiPalette, light = false): void {
   root.setProperty("--color-bad", status.bad);
   root.setProperty("--color-muted", ui.muted);
   root.setProperty("--color-text", ui.text);
+  // The paint of an edited cell of a database grid (see `editedPaint`).
+  const edited = editedPaint(ui);
+  root.setProperty("--color-edited", edited.tint);
+  root.setProperty("--color-edited-mark", edited.mark);
 }

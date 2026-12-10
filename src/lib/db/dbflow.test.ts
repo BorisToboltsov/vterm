@@ -264,6 +264,263 @@ describe("grid", () => {
   }
   const many = (n: number, cols = [col("id", "1", "1")]) => answer({ columns: cols, rows: Array.from({ length: n }, (_, i) => [String(i + 1)]) });
 
+  // ── Enter and Tab carry the edit to the next cell (ADR 0090) ────────────────
+  /** The grid of the keyboard tests: two rows, two columns, editable. */
+  async function editGrid(rows: string[][]) {
+    const edited: unknown[] = [];
+    render(DbResultGrid, {
+      outcome: answer({ columns: rows[0].map((_, c) => col(`c${c}`, "1", String(c + 1))), rows }),
+      canEdit: () => true,
+      onedit: (...a: unknown[]) => edited.push(a),
+    });
+    Object.defineProperty(screen.getByTestId("db-grid"), "clientHeight", { value: 240, configurable: true });
+    return edited;
+  }
+  /** Double-click a cell into its editor. */
+  async function editorOf(cell: HTMLElement): Promise<HTMLInputElement | HTMLTextAreaElement> {
+    await fireEvent.dblClick(cell);
+    await waitFor(() => {
+      const el = cell.querySelector("input, textarea");
+      expect(el).toBeTruthy();
+    });
+    return cell.querySelector("input, textarea") as HTMLInputElement;
+  }
+
+  it("commits on Enter, closes the editor, and selects the cell below", async () => {
+    const edited = await editGrid([["one", "x"], ["two", "y"]]);
+    const cells = screen.getAllByRole("gridcell");
+    const input = await editorOf(cells[0]);
+    await fireEvent.input(input, { target: { value: "new" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    // The change is in once, the editor is closed — not opened again by the key
+    // that reached the grid — and the grid keeps its keys.
+    expect(edited).toEqual([[0, 0, "new"]]);
+    expect(screen.getByTestId("db-grid").querySelector("input, textarea")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByTestId("db-grid"));
+    // The cell below, in the same column.
+    expect(cells[2].className).toContain("outline-accent");
+    expect(cells[0].className).not.toContain("outline-accent");
+  });
+
+  it("commits on Enter on the last row, and the selection stays there", async () => {
+    const edited = await editGrid([["one"], ["two"]]);
+    const cells = screen.getAllByRole("gridcell");
+    const input = await editorOf(cells[1]);
+    await fireEvent.input(input, { target: { value: "new" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(edited).toEqual([[1, 0, "new"]]);
+    expect(cells[1].className).toContain("outline-accent");
+  });
+
+  it("Shift+Enter commits without moving; in a multiline editor it stays a line break", async () => {
+    const edited = await editGrid([["one", "x"], ["two", "y"]]);
+    const cells = screen.getAllByRole("gridcell");
+    const input = await editorOf(cells[0]);
+    await fireEvent.input(input, { target: { value: "new" } });
+    await fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(edited).toEqual([[0, 0, "new"]]);
+    expect(cells[0].className).toContain("outline-accent");
+    // A value with line breaks edits in a textarea: Shift+Enter inserts one, nothing is sent.
+    document.body.innerHTML = "";
+    const lines = await editGrid([["a\nb", "x"]]);
+    const cells2 = screen.getAllByRole("gridcell");
+    const area = await editorOf(cells2[0]);
+    expect(area.tagName).toBe("TEXTAREA");
+    await fireEvent.input(area, { target: { value: "a\nb\nc" } });
+    await fireEvent.keyDown(area, { key: "Enter", shiftKey: true });
+    expect(lines).toEqual([]);
+  });
+
+  it("commits on Tab and Shift+Tab and moves aside, staying inside the grid", async () => {
+    const edited = await editGrid([["one", "x"], ["two", "y"]]);
+    const cells = screen.getAllByRole("gridcell");
+    const input = await editorOf(cells[0]);
+    await fireEvent.input(input, { target: { value: "new" } });
+    await fireEvent.keyDown(input, { key: "Tab" });
+    expect(edited).toEqual([[0, 0, "new"]]);
+    expect(cells[1].className).toContain("outline-accent");
+    const next = await editorOf(cells[1]);
+    await fireEvent.input(next, { target: { value: "z" } });
+    await fireEvent.keyDown(next, { key: "Tab", shiftKey: true });
+    expect(edited).toEqual([[0, 0, "new"], [0, 1, "z"]]);
+    expect(cells[0].className).toContain("outline-accent");
+    // Beyond the last column and before the first: the selection stays.
+    const right = await editorOf(cells[1]);
+    await fireEvent.keyDown(right, { key: "Tab" });
+    expect(cells[1].className).toContain("outline-accent");
+  });
+
+  it("moves by Tab and Shift+Tab without an editor, too", async () => {
+    await editGrid([["one", "x"], ["two", "y"]]);
+    const cells = screen.getAllByRole("gridcell");
+    await fireEvent.click(cells[0]);
+    const grid = screen.getByTestId("db-grid");
+    await fireEvent.keyDown(grid, { key: "Tab" });
+    expect(cells[1].className).toContain("outline-accent");
+    await fireEvent.keyDown(grid, { key: "Tab", shiftKey: true });
+    expect(cells[0].className).toContain("outline-accent");
+  });
+
+  it("paints an edited cell with the theme's tokens and a stripe, not a share of the accent", async () => {
+    render(DbResultGrid, {
+      outcome: answer({ columns: [col("a", "1", "1"), col("b", "1", "2")], rows: [["one", "x"], ["two", "y"]] }),
+      edits: { set: { 0: { 0: "new" } }, deleted: [] },
+      canEdit: () => true,
+      onedit: vi.fn(),
+    });
+    const cells = screen.getAllByRole("gridcell");
+    expect(cells[0].className).toContain("bg-edited");
+    expect(cells[0].className).toContain("shadow-[inset_0.1875rem_0_0_var(--color-edited-mark)]");
+    expect(cells[1].className).not.toContain("bg-edited");
+  });
+
+  // ── The picker of a temporal cell (ADR 0090) ────────────────────────────────
+  /** A grid with a date, a time and a text column. */
+  async function dateGrid() {
+    const edited: unknown[] = [];
+    render(DbResultGrid, {
+      outcome: answer({
+        columns: [col("d", "1", "1"), col("t", "1", "2"), col("note", "1", "3"), col("bad", "1", "4")].map((c, i) => ({ ...c, typeName: ["date", "timestamptz", "text", "date"][i] })),
+        rows: [["2026-12-10", "2026-12-10 09:14:03.512+03", "x", "infinity"]],
+      }),
+      canEdit: () => true,
+      onedit: (...a: unknown[]) => edited.push(a),
+    });
+    Object.defineProperty(screen.getByTestId("db-grid"), "clientHeight", { value: 240, configurable: true });
+    return edited;
+  }
+  /** The calendar's button for a day of the month shown. */
+  const dayButton = (d: number) => screen.getAllByRole("gridcell", { name: String(d) }).find((b) => b.closest('[role="grid"]')) ?? null;
+
+  it("opens a picker under a date cell, and a day keeps the clock and the offset", async () => {
+    const edited = await dateGrid();
+    const cells = screen.getAllByRole("gridcell");
+    await fireEvent.dblClick(cells[0]);
+    const input = cells[0].querySelector("input, textarea") as HTMLInputElement;
+    expect(input).toBeTruthy();
+    // The picker opens at once, on the month of the value.
+    await waitFor(() => expect(screen.getByTestId("db-date-picker")).toBeTruthy());
+    expect(screen.getByTestId("db-date-picker").textContent).toContain("December");
+    await fireEvent.click(dayButton(18)!);
+    expect(input.value).toBe("2026-12-18");
+    // A timestamp's day keeps its clock, fractions and zone offset.
+    await fireEvent.dblClick(cells[1]);
+    const ts = cells[1].querySelector("input, textarea") as HTMLInputElement;
+    await waitFor(() => expect(screen.getByTestId("db-date-picker")).toBeTruthy());
+    await fireEvent.click(dayButton(25)!);
+    expect(ts.value).toBe("2026-12-25 09:14:03.512+03");
+    expect(edited).toEqual([]);
+  });
+
+  it("follows the text typed in the cell, and «Now» writes this computer's clock in the cell's zone", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 10, 23, 5, 7));
+    await dateGrid();
+    const cells = screen.getAllByRole("gridcell");
+    await fireEvent.dblClick(cells[1]);
+    const input = cells[1].querySelector("input, textarea") as HTMLInputElement;
+    await waitFor(() => expect(screen.getByTestId("db-date-picker")).toBeTruthy());
+    await fireEvent.input(input, { target: { value: "2027-01-05 10:00:00+03" } });
+    expect(screen.getByTestId("db-date-picker").textContent).toContain("January");
+    expect(dayButton(5)?.getAttribute("aria-selected")).toBe("true");
+    await fireEvent.click(screen.getByRole("button", { name: "Now" }));
+    expect(input.value).toBe("2026-12-10 23:05:07+03");
+    // A date asks for «Today» and writes the day alone.
+    await fireEvent.dblClick(cells[0]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Today" })).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "Today" }));
+    expect((cells[0].querySelector("input, textarea") as HTMLInputElement).value).toBe("2026-12-10");
+    vi.useRealTimers();
+  });
+
+  it("closes by the button and by Escape twice, and Enter and Tab commit what it wrote; NULL edits to NULL", async () => {
+    const edited = await dateGrid();
+    const cells = screen.getAllByRole("gridcell");
+    await fireEvent.dblClick(cells[0]);
+    const input = cells[0].querySelector("input, textarea") as HTMLInputElement;
+    await waitFor(() => expect(screen.getByTestId("db-date-picker")).toBeTruthy());
+    // The button closes and opens the picker again.
+    await fireEvent.click(screen.getByRole("button", { name: "Date and time" }));
+    expect(screen.queryByTestId("db-date-picker")).toBeNull();
+    expect(input).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Date and time" }));
+    expect(screen.getByTestId("db-date-picker")).toBeTruthy();
+    // The first Escape closes the picker, the second drops the edit; nothing is recorded.
+    await fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByTestId("db-date-picker")).toBeNull();
+    await fireEvent.keyDown(input, { key: "Escape" });
+    expect(edited).toEqual([]);
+    // Enter commits the picked day.
+    await fireEvent.dblClick(cells[0]);
+    await waitFor(() => expect(screen.getByTestId("db-date-picker")).toBeTruthy());
+    await fireEvent.click(dayButton(18)!);
+    await fireEvent.keyDown(cells[0].querySelector("input, textarea") as HTMLInputElement, { key: "Enter" });
+    expect(edited).toEqual([[0, 0, "2026-12-18"]]);
+    // NULL from the picker edits the cell to NULL and closes.
+    await fireEvent.dblClick(cells[0]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "NULL" })).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "NULL" }));
+    expect(edited).toEqual([[0, 0, "2026-12-18"], [0, 0, null]]);
+    expect(screen.queryByTestId("db-date-picker")).toBeNull();
+  });
+
+  it("gives no picker to a text cell or to a temporal value that is not a date", async () => {
+    await dateGrid();
+    const cells = screen.getAllByRole("gridcell");
+    await fireEvent.dblClick(cells[2]);
+    expect(cells[2].querySelector("input, textarea")).toBeTruthy();
+    expect(screen.queryByTestId("db-date-picker")).toBeNull();
+    await fireEvent.dblClick(cells[3]);
+    expect(cells[3].querySelector("input, textarea")).toBeTruthy();
+    expect(screen.queryByTestId("db-date-picker")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Date and time" })).toBeNull();
+  });
+
+  it("an untouched editor closed by Enter records nothing", async () => {
+    const edited = await editGrid([["one", "x"]]);
+    const cells = screen.getAllByRole("gridcell");
+    const input = await editorOf(cells[0]);
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(edited).toEqual([]);
+    expect(screen.getByTestId("db-grid").querySelector("input, textarea")).toBeNull();
+  });
+
+  it("reverts a changed cell from its menu — offered where a cell was changed, alone", async () => {
+    const edited: unknown[] = [];
+    render(DbResultGrid, {
+      outcome: answer({ columns: [col("a", "1", "1"), col("b", "1", "2")], rows: [["one", "x"]] }),
+      edits: { set: { 0: { 0: "new" } }, deleted: [] },
+      canEdit: () => true,
+      onedit: (...a: unknown[]) => edited.push(a),
+    });
+    const cells = screen.getAllByRole("gridcell");
+    // An untouched cell: the value it would return is the one it shows.
+    await fireEvent.contextMenu(cells[1]);
+    expect((screen.getByRole("menuitem", { name: "Return the value" }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    // A changed one: choosing it sets the answer's value back — the edit comes off in `setCell`.
+    await fireEvent.contextMenu(cells[0]);
+    expect((screen.getByRole("menuitem", { name: "Return the value" }) as HTMLButtonElement).disabled).toBe(false);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Return the value" }));
+    expect(edited).toEqual([[0, 0, "one"]]);
+  });
+
+  it("copies as from the cell menu — five formats, each the caller's to take", async () => {
+    const onexport = vi.fn();
+    render(DbResultGrid, {
+      outcome: answer({ columns: [col("a", "1", "1")], rows: [["one"]] }),
+      canEdit: () => true,
+      onedit: vi.fn(),
+      onexport,
+    });
+    await fireEvent.contextMenu(screen.getByRole("gridcell"));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Copy as" }));
+    const items = screen.getAllByRole("menuitem").map((b) => b.textContent?.trim());
+    for (const label of ["CSV", "TSV (for a spreadsheet)", "JSON", "Markdown table", "INSERT statements"]) expect(items).toContain(label);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "INSERT statements" }));
+    expect(onexport).toHaveBeenCalledWith("insert");
+  });
+
   it("asks for more rows a screen before its end, and not before it is measured", async () => {
     const onend = vi.fn();
     const first = many(200);

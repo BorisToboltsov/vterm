@@ -19,8 +19,10 @@
   import type { MenuItem, OpenMenu } from "../ui/ctxmenu";
   import Icon from "../ui/Icon.svelte";
   import { nearEnd, windowRange } from "../ui/virtuallist";
+  import DbDatePicker from "./DbDatePicker.svelte";
   import type { Edits } from "./dbedit";
-  import { cellLine, columnChars, rowLine } from "./dbgrid";
+  import { temporal, parseDbDate, type Temporal } from "./dbdate";
+  import { cellLine, columnChars, rowLine, type ExportFormat } from "./dbgrid";
 
   let {
     outcome,
@@ -37,6 +39,7 @@
     onlink,
     onselect,
     onend,
+    onexport,
     refusal = null,
   }: {
     outcome: DbOutcome;
@@ -62,6 +65,8 @@
     onselect?: (cell: { row: number; col: number } | null) => void;
     /** The rows on screen came near the end of those read: read more of them. */
     onend?: () => void;
+    /** The rows shown, asked to be copied in a format (the caller names the table and the session). */
+    onexport?: (format: ExportFormat) => void;
     /** Why the answer's cells are not edited, once known; null — they may be, or it is not known yet. */
     refusal?: string | null;
   } = $props();
@@ -72,6 +77,9 @@
   let scroller: HTMLDivElement | undefined = $state();
   let selected = $state<{ row: number; col: number } | null>(null);
   let editing = $state<{ row: number; col: number; value: string; touched: boolean; lines: boolean } | null>(null);
+  /** Where the temporal cell being edited is on the page: its picker opens under it (ADR 0090). */
+  let anchor = $state<{ left: number; top: number; bottom: number } | null>(null);
+  let innerH = $state(0);
   /** Asked to edit before editability was known: edited once it is. */
   let wanted: { row: number; col: number } | null = null;
   /** An edit was asked of an answer that cannot be edited: the reason is said above the rows. */
@@ -94,6 +102,8 @@
   };
   const changed = (row: number, col: number): boolean => !!edits?.set[row] && col in edits.set[row];
   const deleted = (row: number): boolean => !!edits?.deleted.includes(row);
+  /** Which temporal kind a column is: the picker of a cell of it, if its value is one (ADR 0090). */
+  const pickerKind = (col: number): Temporal | null => temporal(outcome.columns[col]?.typeName ?? "");
 
   // Another answer: nothing of the last one is selected or edited. More rows of
   // the same answer keep both — the rows before them did not move.
@@ -149,11 +159,39 @@
     }
     if (!canEdit(row, col) || deleted(row)) return;
     const value = shown(row, col) ?? "";
+    selected = { row, col };
+    anchor = null;
     editing = { row, col, value, touched: false, lines: /[\r\n]/.test(value) };
     await tick();
     const box = scroller?.querySelector<HTMLInputElement | HTMLTextAreaElement>("[data-cell-input]");
     box?.focus({ preventScroll: true });
     box?.select();
+    // A temporal value stands on a calendar: the picker opens at once, as PyCharm's does.
+    if (pickerKind(col) && parseDbDate(value)) await openPicker();
+  }
+
+  /** The picker under the cell being edited — over it near the bottom, with the window for bounds. */
+  async function openPicker() {
+    await tick();
+    // $derived is not read past an await in vitest: the $state is asked directly.
+    const ed = editing;
+    if (!ed) return;
+    const el = scroller?.querySelector<HTMLElement>(`[data-cell="${ed.row}:${ed.col}"]`);
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    anchor = { left: r.left, top: r.top, bottom: r.bottom };
+  }
+
+  /** The grid scrolled: the picker follows its cell — or, with the cell out of the drawn window, goes. */
+  function followPicker() {
+    if (!anchor || !editing) return;
+    const el = scroller?.querySelector<HTMLElement>(`[data-cell="${editing.row}:${editing.col}"]`);
+    if (!el) {
+      anchor = null;
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    anchor = { left: r.left, top: r.top, bottom: r.bottom };
   }
 
   function commit() {
@@ -161,16 +199,49 @@
     // Untouched is unchanged: a NULL is not an empty string.
     if (editing.touched) onedit?.(editing.row, editing.col, editing.value);
     editing = null;
+    anchor = null;
+  }
+
+  /** The selection on a cell, scrolled into view — where Enter or Tab carried the edit. */
+  function land(row: number, col: number) {
+    selected = { row: Math.max(0, Math.min(outcome.rows.length - 1, row)), col: Math.max(0, Math.min(outcome.columns.length - 1, col)) };
+    // The grid keeps its keys: with the editor gone, focus falls to the container.
+    scroller?.focus({ preventScroll: true });
+    scroller?.querySelector(`[data-cell="${selected.row}:${selected.col}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   function editKey(e: KeyboardEvent) {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
+    // ⌘/Ctrl+Enter commits and goes on to the document: it applies the edits
+    // (ADR 0090) — the only key of the editor the grid's handler may see.
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       commit();
-    } else if (e.key === "Escape") {
+      scroller?.focus({ preventScroll: true });
+      return;
+    }
+    // The editor's keys do not reach the grid's own: Enter has committed — the
+    // edit is over, not asked again.
+    e.stopPropagation();
+    if (e.key === "Escape") {
       e.preventDefault();
-      e.stopPropagation();
-      editing = null;
+      // The picker first, the edit after — two layers, two Escapes.
+      if (anchor) anchor = null;
+      else editing = null;
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      const { row, col } = editing!;
+      commit();
+      land(row, col + (e.shiftKey ? -1 : 1));
+    } else if (e.key === "Enter" && editing && (!e.shiftKey || !editing.lines)) {
+      // In a multiline editor Shift+Enter stays a line break.
+      e.preventDefault();
+      if (e.shiftKey) {
+        commit();
+        scroller?.focus({ preventScroll: true });
+      } else {
+        const { row, col } = editing;
+        commit();
+        land(row + 1, col);
+      }
     }
   }
 
@@ -185,11 +256,23 @@
       { icon: "copy", label: t("db.grid.copyRow"), onSelect: () => void writeClipboard(rowLine(outcome.rows[row].map((_, c) => shown(row, c)))) },
       { icon: "copy", label: t("db.grid.copyColumn"), onSelect: () => void writeClipboard(outcome.columns[col].name) },
     ];
+    if (onexport) {
+      // The rows it copies are the ones shown — the caller names the table and the session (ADR 0090).
+      items.push({
+        kind: "submenu",
+        key: "export",
+        icon: "copy",
+        label: t("db.export"),
+        items: (["csv", "tsv", "json", "markdown", "insert"] as const).map((f) => ({ icon: "copy", label: t(`db.export.${f}`), onSelect: () => onexport(f) })),
+      });
+    }
     const mayDelete = canDelete?.(row) ?? false;
     if (onedit && (refusal || canEdit === null || may || mayDelete)) {
       items.push(
         { kind: "separator" },
         { icon: "pencil", label: t("db.grid.edit"), disabled: !!refusal || (canEdit !== null && !may), onSelect: () => void startEdit(row, col) },
+        // Set back to what the answer said: the edit above it comes off (setCell).
+        { icon: "redo", label: t("db.grid.revert"), disabled: !changed(row, col), onSelect: () => onedit?.(row, col, outcome.rows[row][col]) },
         { icon: "circleOff", label: t("db.grid.setNull"), disabled: !may || value === null, onSelect: () => onedit?.(row, col, null) },
         {
           icon: deleted(row) ? "redo" : "trash",
@@ -211,12 +294,15 @@
     const move = (r: number, c: number) => {
       selected = { row: Math.max(0, Math.min(outcome.rows.length - 1, r)), col: Math.max(0, Math.min(outcome.columns.length - 1, c)) };
       e.preventDefault();
+      scroller?.querySelector(`[data-cell="${selected.row}:${selected.col}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
     };
     if (e.key === "ArrowDown") move(row + 1, col);
     else if (e.key === "ArrowUp") move(row - 1, col);
     else if (e.key === "ArrowRight") move(row, col + 1);
     else if (e.key === "ArrowLeft") move(row, col - 1);
-    else if (e.key === "Enter" || e.key === "F2") {
+    else if (e.key === "Tab") move(row, col + (e.shiftKey ? -1 : 1));
+    else if (e.key === "F2" || (e.key === "Enter" && !e.metaKey && !e.ctrlKey)) {
+      // Enter with ⌘/Ctrl is the document's: it applies the edits (ADR 0090).
       e.preventDefault();
       void startEdit(row, col);
     } else if ((e.metaKey || e.ctrlKey) && chordLetter(e) === "c") {
@@ -225,6 +311,8 @@
     }
   }
 </script>
+
+<svelte:window bind:innerHeight={innerH} />
 
 <div class="flex h-full min-h-0 flex-col">
   {#if told && refusal}
@@ -239,7 +327,10 @@
     class="min-h-0 flex-1 overflow-auto font-mono text-xs outline-none [overflow-anchor:none]"
     bind:this={scroller}
     bind:clientHeight={viewportH}
-    onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop - ROW_H)}
+    onscroll={(e) => {
+      scrollTop = (e.currentTarget as HTMLElement).scrollTop - ROW_H;
+      followPicker();
+    }}
     onkeydown={onkey}
     tabindex="0"
     role="grid"
@@ -282,18 +373,42 @@
                 {@const isSel = selected?.row === index && selected?.col === col}
                 <div
                   class="shrink-0 {editing?.row === index && editing.col === col ? 'relative' : 'truncate'} border-r border-edge/40 px-2 leading-6 {outcome.columns[col].numeric ? 'text-right' : ''} {changed(index, col)
-                    ? 'bg-accent/15'
+                    ? 'bg-edited shadow-[inset_0.1875rem_0_0_var(--color-edited-mark)]'
                     : ''} {isSel ? 'outline outline-1 -outline-offset-1 outline-accent' : ''} {v === null ? 'italic text-muted' : 'text-text'}"
                   style="width: {widths[col]}"
                   role="gridcell"
                   tabindex="-1"
+                  data-cell="{index}:{col}"
                   onclick={() => (selected = { row: index, col })}
                   ondblclick={() => void startEdit(index, col)}
                   oncontextmenu={(e) => cellMenu(e, index, col)}
                   onkeydown={() => {}}
                 >
                   {#if editing?.row === index && editing.col === col}
-                    {#if editing.lines}
+                    {#if pickerKind(col) && parseDbDate(editing.value)}
+                      <!-- A temporal cell: its text stays editable, the calendar opens by the button (ADR 0090). -->
+                      <div class="absolute inset-y-0 left-0 z-20 flex w-full items-center rounded-sm border border-accent bg-panel pr-0.5">
+                        <input
+                          data-cell-input
+                          class="h-full min-w-0 flex-1 bg-transparent px-1 text-xs text-text outline-none"
+                          bind:value={editing.value}
+                          oninput={() => editing && (editing.touched = true)}
+                          onkeydown={editKey}
+                          onblur={commit}
+                        />
+                        <button
+                          type="button"
+                          class="shrink-0 rounded p-0.5 text-muted hover:bg-edge hover:text-text {anchor ? 'bg-accent/15 text-accent' : ''}"
+                          aria-label={t("db.date.title")}
+                          use:tooltip={t("db.date.title")}
+                          tabindex="-1"
+                          onmousedown={(e) => e.preventDefault()}
+                          onclick={() => (anchor ? (anchor = null) : void openPicker())}
+                        >
+                          <Icon name="calendar" size={12} />
+                        </button>
+                      </div>
+                    {:else if editing.lines}
                       <!-- An input would drop the value's line breaks. -->
                       <textarea
                         data-cell-input
@@ -338,3 +453,26 @@
   </div>
 </div>
 <ContextMenu {menu} onclose={() => (menu = null)} />
+{#if editing && anchor}
+  {@const kind = pickerKind(editing.col)}
+  {#if kind && parseDbDate(editing.value)}
+    <DbDatePicker
+      {anchor}
+      viewportH={innerH}
+      value={editing.value}
+      {kind}
+      onpick={(text) => {
+        if (editing) {
+          editing.value = text;
+          editing.touched = true;
+        }
+      }}
+      onnull={() => {
+        if (editing) onedit?.(editing.row, editing.col, null);
+        editing = null;
+        anchor = null;
+      }}
+      onclose={() => (anchor = null)}
+    />
+  {/if}
+{/if}

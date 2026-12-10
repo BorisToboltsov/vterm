@@ -68,6 +68,8 @@ export const ICONS = {
   chevronUp: '<path d="M6 15l6-6 6 6"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
   table: '<rect x="3" y="4" width="18" height="16" rx="1"/><path d="M3 9h18M3 14h18M9 4v16"/>',
+  // A temporal cell's picker — a calendar page (ADR 0090).
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
   play: '<path d="M7 5v14l11-7z"/>',
   // Stop — a filled square (halts an in-flight AI request).
   stop: '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>',

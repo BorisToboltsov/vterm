@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tick } from "svelte";
 import type { DbColumn, DbOutcome } from "../types";
 
 // A table document and the browse connection over a mocked backend (ADR 0081):
@@ -56,6 +57,19 @@ vi.mock("../api/db", () => ({
     env.closed.push(id);
   }),
 }));
+
+// What «Copy as» put on the clipboard and said about it (ADR 0090).
+const copied = vi.hoisted(() => ({ text: [] as string[], toasts: [] as string[] }));
+vi.mock("../app/clipboard", () => ({
+  writeClipboard: (text: string) => {
+    copied.text.push(text);
+    return Promise.resolve();
+  },
+}));
+vi.mock("../stores/toasts.svelte", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../stores/toasts.svelte")>();
+  return { ...actual, notifySuccess: (message: string) => copied.toasts.push(message) };
+});
 
 import * as store from "../stores/db.svelte";
 import { setLocale } from "../i18n";
@@ -126,6 +140,8 @@ beforeEach(() => {
   env.applied.length = 0;
   env.closed.length = 0;
   env.connects = 0;
+  copied.text.length = 0;
+  copied.toasts.length = 0;
   env.answer = (sql) => catalogAnswers(sql) ?? (sql.startsWith("SELECT * FROM") ? page(3) : undefined);
 });
 afterEach(() => {
@@ -359,6 +375,65 @@ describe("a table's rows", () => {
     expect(onopen).toHaveBeenCalledWith({ schema: "public", name: "customers" }, `"id" = '42'`);
   });
 
+  it("carries its edits in the toolbar, and ⌘/Ctrl+Enter applies them from anywhere", async () => {
+    env.answer = (sql) => catalogAnswers(sql) ?? (sql.startsWith("SELECT * FROM") ? page(3) : editMeta(sql));
+    const id = await openTable();
+    const doc = { id, db: { place: null, dbId: "d", kind: "postgres", view: "table", table: orders } } as unknown as EditorDoc;
+    render(DbTableView, { doc, profile: null, serverName: "here", onopen: vi.fn(), onconsole: vi.fn() });
+    // No edits yet: the toolbar carries no group of them.
+    expect(screen.queryByTestId("db-table-edits-count")).toBeNull();
+    // A cell edited by the chord itself: the edit is committed, and the question to apply is asked at once.
+    const cells = screen.getAllByRole("gridcell");
+    await fireEvent.dblClick(cells[1]);
+    const input = cells[1].querySelector("input, textarea") as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "7" } });
+    await fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    expect(screen.getByTestId("db-table-edits-count").textContent).toBe("Changes: 1");
+    expect(screen.getByTestId("confirm").textContent).toContain("Apply");
+    await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByTestId("confirm")).toBeNull();
+    // The chord from the toolbar's own ground does the same; without edits it does nothing.
+    await fireEvent.keyDown(screen.getByTestId("db-table"), { key: "Enter", metaKey: true });
+    expect(screen.getByTestId("confirm")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    store.discardDbEdits(id);
+    await tick();
+    expect(screen.queryByTestId("db-table-edits-count")).toBeNull();
+    await fireEvent.keyDown(screen.getByTestId("db-table"), { key: "Enter", metaKey: true });
+    expect(screen.queryByTestId("confirm")).toBeNull();
+    // A plain Enter in the grid saves the value and moves on — no question.
+    await fireEvent.dblClick(cells[1]);
+    const plain = cells[1].querySelector("input, textarea") as HTMLInputElement;
+    await fireEvent.input(plain, { target: { value: "8" } });
+    await fireEvent.keyDown(plain, { key: "Enter" });
+    expect(screen.queryByTestId("confirm")).toBeNull();
+    expect(screen.getByTestId("db-table-edits-count").textContent).toBe("Changes: 1");
+    // The group's buttons do what the bottom strip's did: SQL shows the statements, discard drops them.
+    await fireEvent.click(screen.getByTestId("db-table-show-sql"));
+    expect(screen.getByTestId("db-table-sql").textContent).toContain("SET \"customer_id\" = '8'");
+    await fireEvent.click(screen.getByTestId("db-edit-discard"));
+    await tick();
+    expect(screen.queryByTestId("db-table-edits-count")).toBeNull();
+    expect(screen.queryByTestId("db-table-sql")).toBeNull();
+  });
+
+  it("copies its rows as from a cell's menu — the shown rows, the table named for INSERT", async () => {
+    const id = await openTable();
+    const doc = { id, db: { place: null, dbId: "d", kind: "postgres", view: "table", table: orders } } as unknown as EditorDoc;
+    render(DbTableView, { doc, profile: null, serverName: "here", onopen: vi.fn(), onconsole: vi.fn() });
+    await fireEvent.contextMenu(screen.getAllByRole("gridcell")[1]);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Copy as" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "CSV" }));
+    expect(copied.text.at(-1)).toBe("id,customer_id\n1,42\n2,\n3,\n");
+    expect(copied.toasts.at(-1)).toBe("3 rows copied");
+    // INSERT names the table the rows came from.
+    await fireEvent.contextMenu(screen.getAllByRole("gridcell")[1]);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Copy as" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "INSERT statements" }));
+    expect(copied.text.at(-1)).toContain('INSERT INTO "public"."orders"');
+    expect(copied.toasts.at(-1)).toBe("3 rows copied");
+  });
+
   it("applies its edits on the browse connection and reads its page again", async () => {
     env.answer = (sql) =>
       catalogAnswers(sql) ??
@@ -440,6 +515,32 @@ describe("the value beside the rows", () => {
     expect(p.onfollow).toHaveBeenCalledWith({ schema: "public", name: "customers" }, `"id" = '42'`);
     await fireEvent.click(screen.getByTestId("db-value-from"));
     expect(p.onfollow).toHaveBeenLastCalledWith({ schema: "public", name: "lines" }, `"order_id" = '7'`);
+  });
+
+  it("shows the value as the grid does: the edit, not the answer it came from", async () => {
+    env.answer = (sql) => catalogAnswers(sql) ?? (sql.startsWith("SELECT * FROM") ? page(3) : editMeta(sql));
+    const id = await openTable();
+    const doc = { id, db: { place: null, dbId: "d", kind: "postgres", view: "table", table: orders } } as unknown as EditorDoc;
+    render(DbTableView, { doc, profile: null, serverName: "here", onopen: vi.fn(), onconsole: vi.fn() });
+    // The panel stands beside the rows once the document is wide enough for both.
+    const root = screen.getByTestId("db-table");
+    Object.defineProperty(root, "clientWidth", { value: 800, configurable: true });
+    const observers = (ResizeObserver as unknown as { instances: { cb: ResizeObserverCallback; targets: Set<Element> }[] }).instances;
+    for (const ro of observers.filter((o) => o.targets.has(root))) ro.cb([{ target: root } as unknown as ResizeObserverEntry], ro as unknown as ResizeObserver);
+    await Promise.resolve();
+    const cells = screen.getAllByRole("gridcell");
+    // Shift+Enter commits without moving: the panel stays on the cell it shows.
+    await fireEvent.dblClick(cells[1]);
+    const input = cells[1].querySelector("input, textarea") as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "7" } });
+    await fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(screen.getByTestId("db-value-text").textContent).toBe("7");
+    // Typed back to what the answer said: the edit is gone, and so is its value.
+    await fireEvent.dblClick(cells[1]);
+    const again = cells[1].querySelector("input, textarea") as HTMLInputElement;
+    await fireEvent.input(again, { target: { value: "42" } });
+    await fireEvent.keyDown(again, { key: "Enter", shiftKey: true });
+    expect(screen.getByTestId("db-value-text").textContent).toBe("42");
   });
 
   it("reads a long value in parts, by the key, and stops at the cap", async () => {

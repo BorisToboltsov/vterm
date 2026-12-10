@@ -7,7 +7,6 @@
   // last answer share the lower half.
   import { holdSelection } from "../actions/drag";
   import { tooltip } from "../actions/tooltip";
-  import { writeClipboard } from "../app/clipboard";
   import { t } from "../i18n";
   import {
     applyDbEdits,
@@ -26,7 +25,6 @@
     toggleDbRowDelete,
     type RunCheck,
   } from "../stores/db.svelte";
-  import { notifySuccess } from "../stores/toasts.svelte";
   import { setConsoleText, type EditorDoc } from "../stores/workspaces.svelte";
   import type { DbProfile } from "../types";
   import ConfirmDialog from "../ui/ConfirmDialog.svelte";
@@ -39,7 +37,8 @@
   import { completionNames } from "./dbcatalog";
   import { cellEditable, rowEditable } from "./dbedit";
   import { failureText } from "./dberror";
-  import { exportRows, type ExportFormat } from "./dbgrid";
+  import { copyExport } from "./dbexport";
+  import type { ExportFormat } from "./dbgrid";
   import { consoleArgv, profileTitle } from "./dbprofile";
   import { auditLine } from "./sqlclass";
   import { nameParts, offsetOfChar, splitSql, statementAt } from "./sqlsplit";
@@ -179,12 +178,11 @@
   function exportMenu(e: MouseEvent) {
     const out = d?.result?.outcome;
     if (!out) return;
+    // The one copy path (ADR 0090): the cell menu's «Copy as» shares it.
     const pick = (format: ExportFormat) => () => {
       const parts = nameParts(d?.result?.cls.tables[0] ?? "t");
       const name = parts.pop() ?? "t";
-      void writeClipboard(exportRows(out, format, kind, { schema: parts.pop() ?? null, name })).then(() =>
-        notifySuccess(t("db.export.copied", { rows: out.rows.length }), { source: "db", sessionId }),
-      );
+      copyExport(out, format, kind, sessionId, { schema: parts.pop() ?? null, name });
     };
     const items: MenuItem[] = (["csv", "tsv", "json", "markdown", "insert"] as const).map((f) => ({ icon: "copy", label: t(`db.export.${f}`), onSelect: pick(f) }));
     menu = { x: e.clientX, y: e.clientY, items };

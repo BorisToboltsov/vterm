@@ -2,18 +2,21 @@
   // The value of the selected cell beside a table's rows (ADR 0081): all of it,
   // JSON laid out without touching its text, a value the backend cut at 64 KB
   // read to its end by the row's key, the row it points at and the rows
-  // pointing at it. What a database holds is text here, never markup.
+  // pointing at it. What a database holds is text here, never markup. The value
+  // shown and copied is the one the grid shows: the edit, where there is one.
   import { tooltip } from "../actions/tooltip";
   import { writeClipboard } from "../app/clipboard";
   import { t } from "../i18n";
   import type { DbKind, DbOutcome } from "../types";
   import Icon from "../ui/Icon.svelte";
   import type { TableKeys } from "./dbcatalog";
+  import { NO_EDITS, shownValue as editedValue, type Edits } from "./dbedit";
   import { followFk, followIncoming, matchWhere, rowValues, shownValue, textual, type Incoming, type TableRef } from "./dbtable";
   import type { DbTableState } from "../stores/db.svelte";
 
   let {
     outcome,
+    edits = null,
     cell,
     kind,
     keys,
@@ -24,6 +27,8 @@
     onreadAll,
   }: {
     outcome: DbOutcome;
+    /** The pending edits: the value a cell shows is its edit, else what the answer said. */
+    edits?: Edits | null;
     cell: { row: number; col: number } | null;
     kind: DbKind;
     keys: TableKeys;
@@ -36,7 +41,7 @@
   } = $props();
 
   const column = $derived(cell ? (outcome.columns[cell.col] ?? null) : null);
-  const raw = $derived(cell ? (outcome.rows[cell.row]?.[cell.col] ?? null) : null);
+  const raw = $derived(cell && outcome.rows[cell.row] ? editedValue(edits ?? NO_EDITS, outcome, cell.row, cell.col) : null);
   const mine = $derived(!!full && !!cell && full.row === cell.row && full.col === cell.col);
   const text = $derived(mine && full?.text !== null && full?.text !== undefined ? full.text : raw);
   const shown = $derived(column ? shownValue(text, column.typeName) : null);

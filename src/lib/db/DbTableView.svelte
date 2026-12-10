@@ -40,6 +40,7 @@
   import { completionNames } from "./dbcatalog";
   import { cellEditable, rowEditable } from "./dbedit";
   import { failureText } from "./dberror";
+  import { copyExport } from "./dbexport";
   import DbResultGrid from "./DbResultGrid.svelte";
   import DbStatus from "./DbStatus.svelte";
   import DbTableStructure from "./DbTableStructure.svelte";
@@ -180,10 +181,28 @@
   });
   const notEditable = $derived(typeof d?.edit.target === "string" ? d.edit.target : null);
   const loaded = $derived(out?.rows.length ?? 0);
+
+  /** The toolbar's apply button, asked to be pressed or not: on prod and read-only it is danger, as the bottom strip's was. */
+  const applyable = $derived(!conn || !!d?.running || !!d?.edit.applying || discarding !== null);
+
+  /**
+   * `⌘/Ctrl+Enter` applies the edits from anywhere in the document — toolbar,
+   * fields, grid, a cell's editor (ADR 0090). A cell being edited commits first:
+   * its key reaches here only after. While a read runs, an edit applies or a
+   * question is asked — nothing, as the button is disabled then.
+   */
+  function docKey(e: KeyboardEvent) {
+    if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey)) return;
+    if (applyable || pending === 0) return;
+    e.preventDefault();
+    applying = true;
+  }
 </script>
 
 <!-- Not a query container: a `fixed` menu of the grid inside one would stand in the wrong place (panelcontainer.guard). -->
-<div class="flex h-full min-h-0 flex-col bg-panel" bind:clientWidth={width} data-testid="db-table">
+<!-- The keydown is the ⌘/Ctrl+Enter chord alone, not an interaction with the container itself. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="flex h-full min-h-0 flex-col bg-panel" bind:clientWidth={width} onkeydown={docKey} data-testid="db-table">
   <div class="flex shrink-0 flex-wrap items-center gap-1 whitespace-nowrap border-b border-edge px-2 py-1 text-xs">
     <div class="inline-flex overflow-hidden rounded border border-edge" role="tablist">
       {#each [["data", t("db.table.data")], ["structure", t("db.table.structure")], ["ddl", "DDL"]] as [id, label] (id)}
@@ -198,6 +217,30 @@
       {/each}
     </div>
     <span class="ml-1 min-w-0 truncate font-mono text-meta text-muted">{tb ? tableKey(tb.ref) : ""}</span>
+    {#if pending > 0}
+      <!-- As PyCharm's toolbar: the changes stand by the table they are about, and the group wraps as one. -->
+      <span class="flex shrink-0 items-center gap-1">
+        <span class="mx-1 h-4 w-px shrink-0 bg-edge" aria-hidden="true"></span>
+        <span class="flex shrink-0 items-center gap-1 text-warn" data-testid="db-table-edits-count"><Icon name="pencil" size={12} />{t("db.table.edits", { n: pending })}</span>
+        <button type="button" class="rounded px-1 hover:bg-edge hover:text-text {showSql ? 'text-accent' : 'text-muted'}" onclick={() => (showSql = !showSql)} data-testid="db-table-show-sql">SQL</button>
+        <button
+          type="button"
+          class="rounded border border-edge px-2 py-0.5 text-text hover:border-accent"
+          onclick={() => discardDbEdits(doc.id)}
+          data-testid="db-edit-discard">{t("db.edit.discard")}</button
+        >
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded border px-2 py-0.5 {prod || conn?.readOnly ? 'border-danger/60 text-danger' : 'border-accent/60 text-accent'} disabled:opacity-40"
+          disabled={applyable}
+          use:tooltip={t("db.edit.applyHint")}
+          onclick={() => (applying = true)}
+          data-testid="db-table-apply-edits"
+        >
+          <Icon name="check" size={12} />{t("db.edit.apply")} <span class="text-caption text-muted">⌘↵</span>
+        </button>
+      </span>
+    {/if}
     {#if conn?.readOnly}
       <span class="flex items-center gap-1 rounded border border-warn/40 px-1.5 text-meta text-warn" use:tooltip={prod ? t("db.readOnlyProd") : t("db.readOnlyProfile")}>
         <Icon name="lock" size={11} />{t("db.readOnly")}
@@ -339,6 +382,7 @@
             onedit={(r, c, v) => editDbCell(doc.id, r, c, v)}
             ondelete={(r) => toggleDbRowDelete(doc.id, r)}
             onwantEdit={() => void prepareEdit(doc.id)}
+            onexport={(format) => d && out && copyExport(out, format, kind, d.sessionId, { schema: tb?.ref.schema ?? null, name: tb?.ref.name ?? "t" })}
             refusal={notEditable ? t(`db.edit.not.${notEditable}`) : null}
           />
         {/if}
@@ -347,6 +391,7 @@
         <div class="w-64 shrink-0 border-l border-edge">
           <DbValuePanel
             outcome={out}
+            edits={d?.edit.edits ?? null}
             {cell}
             {kind}
             {keys}
@@ -406,18 +451,6 @@
         >
       {/if}
       {#if notEditable && out && !out.error}<span class="truncate">{t(`db.edit.not.${notEditable}`)}</span>{/if}
-      {#if pending > 0}
-        <span class="ml-auto text-warn">{t("db.table.edits", { n: pending })}</span>
-        <button type="button" class="rounded px-1 hover:bg-edge hover:text-text {showSql ? 'text-accent' : ''}" onclick={() => (showSql = !showSql)} data-testid="db-table-show-sql">SQL</button>
-        <button type="button" class="rounded border border-edge px-2 py-0.5 text-text hover:border-accent" onclick={() => discardDbEdits(doc.id)}>{t("db.edit.discard")}</button>
-        <button
-          type="button"
-          class="rounded border px-2 py-0.5 {prod || conn?.readOnly ? 'border-danger/60 text-danger' : 'border-accent/60 text-accent'} disabled:opacity-40"
-          disabled={!conn || !!d?.running || !!d?.edit.applying}
-          onclick={() => (applying = true)}
-          data-testid="db-table-apply-edits">{t("db.edit.apply")}</button
-        >
-      {/if}
     </div>
   {/if}
 </div>
