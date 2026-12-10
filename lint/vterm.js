@@ -144,6 +144,7 @@ const IMPURE_BY_DESIGN = {
   "app/clipboard.ts": "reads the clipboard through the backend: WebKit would prompt",
   "windows/quitsummary.ts": "lists live sessions for the quit dialog from the tab store",
   "files/transferflow.ts": "the one path that starts a transfer: asks before replacing, reports failures",
+  "db/dbexport.ts": "the one path that copies rows as: writes the clipboard and says so with the toast the db guard lists",
 };
 
 function impureFor(t) {

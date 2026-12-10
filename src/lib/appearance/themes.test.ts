@@ -1,12 +1,14 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { colorDistance, contrastRatio } from "./colormix";
+import { colorDistance, contrastRatio, mixHex } from "./colormix";
 import {
   applyRailPalette,
   applyUiPalette,
+  editedPaint,
   railPalette,
   statusPalette,
+  EDIT_VISIBLE,
   STATUS_DARK,
   STATUS_LIGHT,
   DEFAULT_THEME_ID,
@@ -228,6 +230,99 @@ describe("secondary text (muted)", () => {
       "github-light: muted is 3.04:1 on panel, under 4.5",
       "github-light: muted is 2.85:1 on panelAlt, under 4.5",
     ]);
+  });
+});
+
+// ── The paint of an edited cell reads on every theme ─────────────────────────
+//
+// A cell a person has changed is painted, not just remembered (ADR 0090). The
+// accent at a fixed 15 % stood ΔE 4–18 from the panel — invisible on C64 — and
+// a denser share took several themes' text under AA, so `editedPaint` picks the
+// tint per theme; this holds what it picked. Where the text leaves no room for
+// a tint that far, the theme says so and its stripe carries the edit alone.
+
+/** Schemes whose text cannot stand on a tint far from the panel: the stripe carries the edit there. */
+const STRIPE_ONLY: Record<string, string> = {
+  "solarized-dark": "text is base1 at 4.9:1 on base02 — a tint ΔE 22 away takes it under AA",
+  "solarized-light": "text is base01 at 4.4:1 on base2 — the scheme leaves the tint no room",
+  "one-dark": "the scheme's text is dim for its panel — the tint that stands out takes it under AA",
+  nord: "the accent is a paler grey-blue than the panel — the tint tops out at ΔE 21 before the text loses AA",
+  c64: "one-hue scheme: the accent is near the panel's own blue",
+};
+
+/** What is wrong with a theme's paint of an edited cell; empty when nothing is. */
+function editedProblems(theme: Pick<ThemeDef, "id" | "ui">, paint: ReturnType<typeof editedPaint> = editedPaint(theme.ui)): string[] {
+  const { id, ui } = theme;
+  const out: string[] = [];
+  // The least the text keeps on the tint: AA — or what today's 15 % share of the accent already leaves it.
+  const floor = Math.min(AA, contrastRatio(ui.text, mixHex(ui.panel, ui.accent, 15)) ?? AA);
+  if (paint.text < floor) {
+    out.push(`${id}: the text reads ${paint.text.toFixed(2)}:1 on the edited tint, under ${floor.toFixed(2)}`);
+  }
+  if (paint.dE < EDIT_VISIBLE && !(id in STRIPE_ONLY)) {
+    out.push(`${id}: the edited tint stands ΔE ${paint.dE.toFixed(1)} from the panel, under ${EDIT_VISIBLE}`);
+  }
+  // An excuse is a right, not a rest home: a theme whose tint grew past the bar loses it.
+  if (paint.dE >= EDIT_VISIBLE && id in STRIPE_ONLY) {
+    out.push(`${id}: the edited tint stands ΔE ${paint.dE.toFixed(1)} from the panel — drop its excuse`);
+  }
+  for (const [name, bg] of [
+    ["panel", ui.panel],
+    ["panelAlt", ui.panelAlt],
+  ] as const) {
+    const mark = contrastRatio(paint.mark, bg);
+    if (mark === null || mark < 3) out.push(`${id}: the stripe reads ${mark === null ? "?" : mark.toFixed(2)}:1 on ${name}, under 3`);
+  }
+  return out;
+}
+
+describe("the paint of an edited cell", () => {
+  it.each(THEMES.map((t) => [t.name, t] as const))("%s: a tint the text stands on, or a stripe that carries the edit", (_n, theme) => {
+    expect(editedProblems(theme)).toEqual([]);
+  });
+
+  it("is the accent over the panel where the theme allows it — Deep Well's numbers", () => {
+    const { tint, mark, dE, text } = editedPaint(getTheme(DEFAULT_THEME_ID).ui);
+    expect(tint.toLowerCase()).toBe("#2f4362");
+    expect(mark.toLowerCase()).toBe("#7db3ff");
+    expect(dE).toBeCloseTo(25.5, 1);
+    expect(text).toBeCloseTo(6.84, 1);
+    // C64: the accent at any share the text allows stays near the panel's own
+    // blue — the tint is weak on purpose, the stripe carries the edit.
+    const c64 = editedPaint(getTheme("c64").ui);
+    expect(c64.tint.toLowerCase()).toBe("#574aa0");
+    expect(c64.mark.toLowerCase()).toBe("#8c82df");
+  });
+
+  it("is declared for the first paint and written per theme", () => {
+    const theme = getTheme(DEFAULT_THEME_ID);
+    const css = readFileSync(join(process.cwd(), "src", "app.css"), "utf8");
+    const paint = editedPaint(theme.ui);
+    expect(css).toMatch(new RegExp(`--color-edited:\\s*${paint.tint};`));
+    expect(css).toMatch(new RegExp(`--color-edited-mark:\\s*${paint.mark};`));
+    applyUiPalette(getTheme("nord").ui);
+    const nord = editedPaint(getTheme("nord").ui);
+    const style = document.documentElement.style;
+    expect(style.getPropertyValue("--color-edited")).toBe(nord.tint);
+    expect(style.getPropertyValue("--color-edited-mark")).toBe(nord.mark);
+  });
+
+  it("catches what it exists for", () => {
+    // A tint that cannot be seen, on a theme that claims no excuse (Solarized Dark's own numbers).
+    const renamed = { ...getTheme("solarized-dark"), id: "solarized-dark-2" };
+    expect(editedProblems(renamed)).toEqual([
+      "solarized-dark-2: the edited tint stands ΔE 8.7 from the panel, under 22",
+    ]);
+    // An excuse removed from a theme that still needs it — the same fall, seen from the list's side.
+    const c64 = { ...getTheme("c64"), id: "not-c64" };
+    expect(editedProblems(c64)[0]).toContain("under 22");
+    // A paint that takes the text under its floor — what a future `editedPaint` must not return.
+    const dw = getTheme(DEFAULT_THEME_ID);
+    const dimmed = { ...editedPaint(dw.ui), text: 3.9 };
+    expect(editedProblems(dw, dimmed)).toContain("deep-well: the text reads 3.90:1 on the edited tint, under 4.50");
+    // A stripe nobody can read on the panel it is drawn over.
+    const flat = { ...editedPaint(dw.ui), mark: dw.ui.panel };
+    expect(editedProblems(dw, flat)).toContain("deep-well: the stripe reads 1.00:1 on panel, under 3");
   });
 });
 

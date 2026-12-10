@@ -163,6 +163,7 @@
   import DbTableView from "#lib/db/DbTableView.svelte";
   import { pickSession, type TableRef } from "#lib/db/dbtable.ts";
   import { consoleArgv, profileFromContainer, profileTitle, type ContainerSeen } from "#lib/db/dbprofile.ts";
+  import { dbViewIcon } from "#lib/db/dbviews.ts";
   import { parsePorts } from "#lib/docker/dockernet.ts";
   import { askNewDb, attachDb, browseDoc, catalogOf, connectDb, dbDoc, dbRunning, dbWork, dbWorking, dropDb, forgetDb, loadLocalDbs, profilesOf, readTable, showTableTab } from "#lib/stores/db.svelte.ts";
   import type { DbProfile } from "#lib/types.ts";
@@ -3831,7 +3832,7 @@
                                 title={ed.path}
                                 onclick={() => viewClick(tab.sessionId, view)}
                               >
-                                <Icon name="file" size={13} />
+                                <Icon name={ed.db ? dbViewIcon(ed.db.view) : "file"} size={13} />
                                 <span class="max-w-32 truncate">{ed.name}</span>
                                 {#if hint}
                                   <span class="max-w-28 truncate text-meta text-muted" data-testid="doc-hint">{hint}</span>

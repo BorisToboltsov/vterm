@@ -121,14 +121,8 @@
           return true;
         },
       },
-      {
-        key: "Mod-Enter",
-        preventDefault: true,
-        run: () => {
-          onsubmit?.();
-          return true;
-        },
-      },
+      // ⌘/Ctrl-Enter is left to the document: in a table it applies the edits
+      // (ADR 0090), not the field's own filter.
     ]),
   ];
 

@@ -42,6 +42,18 @@ vi.mock("../api/db", () => {
   };
 });
 
+// What «Copy as» put on the clipboard and said about it (ADR 0090).
+const copied = vi.hoisted(() => ({ text: [] as string[], toasts: [] as string[] }));
+vi.mock("../app/clipboard", () => ({
+  writeClipboard: (text: string) => {
+    copied.text.push(text);
+    return Promise.resolve();
+  },
+}));
+vi.mock("../stores/toasts.svelte", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../stores/toasts.svelte")>();
+  return { ...actual, notifySuccess: (message: string) => copied.toasts.push(message) };
+});
 import * as store from "../stores/db.svelte";
 import { setLocale } from "../i18n";
 import type { EditorDoc } from "../stores/workspaces.svelte";
@@ -49,6 +61,7 @@ import DbConsole from "./DbConsole.svelte";
 import DbForm from "./DbForm.svelte";
 import DbPanel from "./DbPanel.svelte";
 import { kindOfImage, newProfile } from "./dbprofile";
+import { dbViewIcon } from "./dbviews";
 
 const profile = (over: Partial<DbProfile> = {}): DbProfile => ({ ...newProfile("postgres", "d"), name: "billing", ...over });
 const server = (databases: DbProfile[]): ServerProfile =>
@@ -118,6 +131,22 @@ describe("console", () => {
   it("runs a read without a question and shows it ran", async () => {
     await consoleWith("SELECT 1");
     await waitFor(() => expect(env.ran).toEqual([{ sql: "SELECT 1", writable: false }]));
+  });
+
+  it("copies its answer as — the same one path the table's cell menu takes", async () => {
+    copied.text.length = 0;
+    copied.toasts.length = 0;
+    env.reply = () => ({ columns: [{ name: "id", typeName: "int4", numeric: true, table: "1650", column: "1", key: false }], rows: [["7"]] });
+    await consoleWith("SELECT id FROM invoices");
+    await screen.findByText("1 rows");
+    await fireEvent.click(screen.getByRole("button", { name: "Copy as" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "JSON" }));
+    expect(JSON.parse(copied.text.at(-1)!)).toEqual([{ id: "7" }]);
+    expect(copied.toasts.at(-1)).toBe("1 rows copied");
+    // INSERT names the table the statement read.
+    await fireEvent.click(screen.getByRole("button", { name: "Copy as" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "INSERT statements" }));
+    expect(copied.text.at(-1)).toContain('INSERT INTO "invoices"');
   });
 });
 
@@ -208,5 +237,17 @@ describe("panel", () => {
     expect(kindOfImage("mysql/mysql-server:8.0")).toBe("mysql");
     for (const image of ["prometheuscommunity/postgres-exporter", "prom/mysqld-exporter", "postgrest/postgrest", "percona/percona-toolkit", "mysql/mysql-router"])
       expect(kindOfImage(image), image).toBeNull();
+  });
+});
+
+// The strip of views tells a connection's documents apart by their icons
+// (ADR 0090): a database document carries its view's, a file stays `file`.
+describe("dbViewIcon", () => {
+  it("gives each database view its own icon, a file keeps its own", () => {
+    expect(dbViewIcon("table")).toBe("table");
+    expect(dbViewIcon("console")).toBe("database");
+    expect(dbViewIcon("activity")).toBe("activity");
+    // Four documents of one connection, four icons: no two of them share one.
+    expect(new Set([dbViewIcon("table"), dbViewIcon("console"), dbViewIcon("activity"), "file"])).toHaveLength(4);
   });
 });

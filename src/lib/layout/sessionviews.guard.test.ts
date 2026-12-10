@@ -236,6 +236,11 @@ export function pageViolations(page: string): string[] {
   if (!/class="absolute flex flex-col \{terminalShown\(views\) \? '' : 'invisible'\}"/.test(markup)) {
     out.push("the terminal is shown whether or not its zone shows it");
   }
+  // A database document's icon in the strip is its view's (ADR 0090) — the
+  // strip asks `dbViewIcon`, it does not paint every document as a file.
+  if (!/name=\{ed\.db \? dbViewIcon\(ed\.db\.view\) : "file"\}/.test(markup)) {
+    out.push("a database document in the strip carries the file's icon");
+  }
   if (!/class="absolute flex flex-col \{zone\?\.active === ed\.id \? '' : 'invisible'\}"/.test(markup)) {
     out.push("a file is shown whether or not its zone shows it");
   }
@@ -694,5 +699,13 @@ describe("session views guard — catches what it exists for", () => {
       "<!-- style={rectStyle(zone ? vp.panes[zone.id] : undefined, vb, VIEW_STRIP)} -->",
     );
     expect(pageViolations(gutted)).toContain("a file is not placed over the zone that holds it");
+  });
+
+  it("a database document that carries the file's icon", () => {
+    expect(
+      pageViolations(
+        mutate(page, 'name={ed.db ? dbViewIcon(ed.db.view) : "file"}', 'name="file"'),
+      ),
+    ).toEqual(["a database document in the strip carries the file's icon"]);
   });
 });
