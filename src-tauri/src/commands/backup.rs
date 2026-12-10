@@ -12,12 +12,16 @@ use tauri::State;
 /// the recipes (`None` — their section is not in this kind of backup), and the
 /// files of the recipes folder left out — the library cannot read them either
 /// (larger than 64 KB, not text, past the 300 it reads), and the user is told.
+/// The projects of the library (ADR 0095) count their files and what was left
+/// out of them the same way.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResult {
     local_databases: Option<usize>,
     scripts: Option<usize>,
     scripts_skipped: usize,
+    projects: Option<usize>,
+    projects_skipped: usize,
 }
 
 /// Write a backup `.zip` archive to `path`. `kind` chooses which sections go in
@@ -53,6 +57,8 @@ pub fn export_backup(
         local_databases: None,
         scripts: None,
         scripts_skipped: 0,
+        projects: None,
+        projects_skipped: 0,
     };
 
     // servers/folders/the databases of this computer + settings travel in an
@@ -130,6 +136,51 @@ pub fn export_backup(
         result.scripts = Some(written);
     }
 
+    // The projects of the library's folder (ADR 0095) under projects/, the same
+    // exclusions an import keeps out — the library never holds them either. A
+    // folder the walker cannot read is named in a warn, and the section then
+    // carries what was read; a file left out by the limits is counted, not
+    // dropped quietly.
+    if manifest.has(backup::SECTION_PROJECTS) {
+        let mut written = 0usize;
+        if let Some(dir) = scenarios::projects_dir() {
+            match scenarios::walk_project(&dir) {
+                Ok((files, skipped_files, _skipped_dirs)) => {
+                    // How many files the library's own limits let the backup
+                    // take, counted before anything is read.
+                    let mut end = files.len();
+                    let mut bytes = 0u64;
+                    for (i, f) in files.iter().enumerate() {
+                        if i == scenarios::MAX_PROJECT_FILES
+                            || bytes + f.size > scenarios::MAX_PROJECT_BYTES
+                        {
+                            end = i;
+                            break;
+                        }
+                        bytes += f.size;
+                    }
+                    for f in &files[..end] {
+                        let data = std::fs::read(&f.path)
+                            .map_err(|e| AppError::Message(format!("read a project file: {e}")))?;
+                        zip.start_file(format!("{}{}", backup::PROJECTS_PREFIX, f.rel), opts)
+                            .map_err(zip_err)?;
+                        zip.write_all(&data)
+                            .map_err(|e| AppError::Message(format!("write a project file: {e}")))?;
+                        written += 1;
+                    }
+                    result.projects_skipped = skipped_files + (files.len() - end);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        source = "storage",
+                        "the projects folder of the library was not read for the backup: {e}"
+                    );
+                }
+            }
+        }
+        result.projects = Some(written);
+    }
+
     zip.finish().map_err(zip_err)?;
     if result.scripts_skipped > 0 {
         tracing::warn!(
@@ -138,11 +189,19 @@ pub fn export_backup(
             "files of the recipes folder were left out of the backup: larger than 64 KB, not text, or past the 300 the library reads"
         );
     }
+    if result.projects_skipped > 0 {
+        tracing::warn!(
+            source = "storage",
+            skipped = result.projects_skipped,
+            "files of the library's projects were left out of the backup: past the limits an import holds the library to"
+        );
+    }
     tracing::info!(
         source = "storage",
         kind = %manifest.kind,
         local_databases = result.local_databases.unwrap_or(0),
         scripts = result.scripts.unwrap_or(0),
+        projects = result.projects.unwrap_or(0),
         "a backup was exported"
     );
     Ok(result)
@@ -162,6 +221,9 @@ pub struct ImportResult {
     recordings: Option<usize>,
     /// Recipes written into the app's folder (`None` when not asked for or absent).
     scripts: Option<usize>,
+    /// Project files written into the library's projects folder (`None` when
+    /// not asked for or absent).
+    projects: Option<usize>,
     /// Databases of this computer added (`None` when none were asked for).
     local_databases: Option<usize>,
     settings: Option<serde_json::Value>,
@@ -190,6 +252,7 @@ pub fn import_backup(
     catalog: Option<ImportCatalog>,
     recordings: bool,
     scripts: Option<bool>,
+    projects: Option<bool>,
     local_databases: Option<Vec<DbProfile>>,
     state: State<AppState>,
 ) -> AppResult<ImportResult> {
@@ -214,15 +277,16 @@ pub fn import_backup(
         let take = (
             recordings && manifest.has(backup::SECTION_RECORDINGS),
             scripts == Some(true) && manifest.has(backup::SECTION_SCRIPTS),
+            projects == Some(true) && manifest.has(backup::SECTION_PROJECTS),
         );
-        let zip = (take.0 || take.1).then_some(zip);
+        let zip = (take.0 || take.1 || take.2).then_some(zip);
         (manifest.kind, settings, zip, take)
     } else {
         (
             backup::KIND_ALL.to_string(),
             backup::decode(&bytes)?.settings,
             None,
-            (false, false),
+            (false, false, false),
         )
     };
 
@@ -232,6 +296,7 @@ pub fn import_backup(
         folders: None,
         recordings: None,
         scripts: None,
+        projects: None,
         local_databases: None,
         settings,
     };
@@ -264,8 +329,65 @@ pub fn import_backup(
         if take.1 {
             result.scripts = Some(import_scripts(zip)?);
         }
+        if take.2 {
+            result.projects = Some(import_projects(zip)?);
+        }
     }
     Ok(result)
+}
+
+/// Write an archive's projects into the library's projects folder (ADR 0095):
+/// each under its own top folder, a taken name getting `-2` — one already in
+/// the library stays as it is. The number of files written.
+fn import_projects(zip: &mut backup::Archive) -> AppResult<usize> {
+    use std::io::Read;
+    let Some(dir) = scenarios::projects_dir() else {
+        return Ok(0);
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::Message(format!("create the projects folder: {e}")))?;
+    let mut count = 0usize;
+    // The archive's top folder → the one it lands in here.
+    let mut placed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (index, rel) in backup::project_entries(zip)? {
+        let (top, rest) = rel.split_once('/').unwrap_or((rel.as_str(), ""));
+        let dest_top = match placed.get(top) {
+            Some(p) => p.clone(),
+            None => {
+                let taken = |n: &str| dir.join(n).exists() || placed.values().any(|v| v == n);
+                let mut name = top.to_string();
+                for n in 2..100 {
+                    if !taken(&name) {
+                        break;
+                    }
+                    name = format!("{top}-{n}");
+                }
+                // Ninety-eight suffixes taken: the time names the folder.
+                if taken(&name) {
+                    name = format!("{top}-{}", crate::now_secs());
+                }
+                placed.insert(top.to_string(), name.clone());
+                name
+            }
+        };
+        let dest = rest
+            .split('/')
+            .fold(dir.join(&dest_top), |p, part| p.join(part));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| AppError::Message(format!("create a project folder: {e}")))?;
+        }
+        let mut f = zip
+            .by_index(index)
+            .map_err(|e| AppError::Message(format!("read archive entry: {e}")))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)
+            .map_err(|e| AppError::Message(format!("read a project file: {e}")))?;
+        std::fs::write(&dest, &buf)
+            .map_err(|e| AppError::Message(format!("write a project file: {e}")))?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Write an archive's recipes into the app's recipes folder — a recipe whose

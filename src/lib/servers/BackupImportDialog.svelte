@@ -13,6 +13,8 @@
     recordings: boolean;
     /** The recipes of the library (ADR 0071). */
     scripts: boolean;
+    /** The projects of the library (ADR 0095). */
+    projects: boolean;
     /** The databases of this computer to add (ADR 0080); null — none. */
     localDatabases: DbProfile[] | null;
   }
@@ -69,6 +71,7 @@
   let takeSettings = $state(true);
   let takeRecordings = $state(true);
   let takeScripts = $state(true);
+  let takeProjects = $state(true);
   let takeLocalDbs = $state(true);
   let mode = $state<ImportMode>("merge");
   let logins = $state<Record<string, string>>({});
@@ -90,6 +93,7 @@
     takeSettings = contents.settings;
     takeRecordings = contents.recordings !== null;
     takeScripts = (contents.scripts ?? null) !== null;
+    takeProjects = (contents.projects ?? null) !== null;
     takeLocalDbs = (contents.localDatabases?.length ?? 0) > 0;
     mode = "merge";
     logins = {};
@@ -144,6 +148,7 @@
         contents.settings ||
         contents.recordings !== null ||
         (contents.scripts ?? null) !== null ||
+        (contents.projects ?? null) !== null ||
         localDbs !== null),
   );
   const chosen = $derived(
@@ -151,6 +156,7 @@
       (takeSettings && !!contents?.settings) ||
       (takeRecordings && contents?.recordings != null) ||
       (takeScripts && contents?.scripts != null) ||
+      (takeProjects && contents?.projects != null) ||
       (takeLocalDbs && localDbs !== null),
   );
   const removes = $derived(!!plan && plan.removed > 0);
@@ -171,6 +177,7 @@
       settings: takeSettings && !!contents?.settings,
       recordings: takeRecordings && contents?.recordings != null,
       scripts: takeScripts && contents?.scripts != null,
+      projects: takeProjects && contents?.projects != null,
       localDatabases: takeLocalDbs && dbPlan ? dbPlan.add : null,
     });
   }
@@ -250,6 +257,13 @@
             <input type="checkbox" bind:checked={takeScripts} data-testid="backup-take-scripts" />
             {t("backup.scripts")}
             <span class="text-muted">{t("backup.scriptsCount", { count: contents.scripts })}</span>
+          </label>
+        {/if}
+        {#if contents.projects != null}
+          <label class="flex items-center gap-2 text-text">
+            <input type="checkbox" bind:checked={takeProjects} data-testid="backup-take-projects" />
+            {t("backup.projects")}
+            <span class="text-muted">{t("backup.projectsCount", { count: contents.projects })}</span>
           </label>
         {/if}
       </div>

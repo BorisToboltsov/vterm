@@ -1,7 +1,8 @@
 <script lang="ts">
-  // Servers of the catalog to run on (ADR 0071): by folder, prod marked, each
-  // saying whether its session is open or will be opened for the run. Shared by
-  // a recipe's run and the "from the catalog" part of a playbook run.
+  // Servers of the catalog to pick, by folder, prod marked — the picker of the
+  // dialogs that start something else (a new project's inventory, a playbook
+  // run's catalog part). The recipe's card has its own picker with the session
+  // dots (`ServerPicker`). Shared as-is by both dialogs.
   import { isProdServer } from "../ai/aiexec";
   import { t } from "../i18n";
   import FilterField from "../ui/FilterField.svelte";
@@ -12,17 +13,11 @@
   let {
     servers,
     selected = $bindable([]),
-    connected,
-    hideStatus = false,
     testid = "target-picker",
   }: {
     servers: ServerProfile[];
     /** Ids of the servers picked. */
     selected?: string[];
-    /** Servers whose session is open now. */
-    connected: ReadonlySet<string>;
-    /** No "open / will connect" column (the playbook's hosts are Ansible's to reach). */
-    hideStatus?: boolean;
     testid?: string;
   } = $props();
 
@@ -74,11 +69,6 @@
           <span class="min-w-0 truncate text-text">{s.alias}</span>
           {#if prod}<span class="rounded bg-danger/15 px-1 text-caption text-danger">prod</span>{/if}
           <span class="min-w-0 truncate text-meta text-muted">{defaultUser(s)}@{s.host}{s.port === 22 ? "" : `:${s.port}`}</span>
-          {#if !hideStatus}
-            <span class="ml-auto shrink-0 text-caption {connected.has(s.id) ? 'text-ok' : 'text-muted'}">
-              {connected.has(s.id) ? t("scenarios.targets.open") : t("scenarios.targets.willConnect")}
-            </span>
-          {/if}
         </label>
       {/each}
     {/each}

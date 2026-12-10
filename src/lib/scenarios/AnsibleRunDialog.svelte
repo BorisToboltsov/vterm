@@ -35,7 +35,6 @@
     open,
     overview,
     servers,
-    connected,
     local,
     library = false,
     initial,
@@ -45,7 +44,6 @@
     open: boolean;
     overview: AnsibleOverview;
     servers: ServerProfile[];
-    connected: ReadonlySet<string>;
     /** The project is on this computer: key files and jump hosts can be passed. */
     local: boolean;
     /** A playbook of the library: no inventory of its own, the catalog's servers only. */
@@ -142,7 +140,7 @@
     {#if library}
       <section data-testid="ansible-library-targets">
         <h3 class="mb-1 text-meta text-muted">{t("scenarios.ansible.catalogTitle", { count: catalog.length })}</h3>
-        <TargetPicker {servers} bind:selected={catalog} {connected} hideStatus testid="ansible-catalog-picker" />
+        <TargetPicker {servers} bind:selected={catalog} testid="ansible-catalog-picker" />
         <p class="mt-1 text-meta text-muted">{local ? t("scenarios.ansible.catalogLocal") : t("scenarios.ansible.catalogRemote")}</p>
         {#if inv.asksPassword.length}<p class="text-meta text-warn">{t("scenarios.ansible.asksPassword")}</p>{/if}
       </section>
@@ -180,7 +178,7 @@
       </button>
       {#if fromCatalog}
         <div class="mt-1">
-          <TargetPicker {servers} bind:selected={catalog} {connected} hideStatus testid="ansible-catalog-picker" />
+          <TargetPicker {servers} bind:selected={catalog} testid="ansible-catalog-picker" />
           <p class="mt-1 text-meta text-muted">{local ? t("scenarios.ansible.catalogLocal") : t("scenarios.ansible.catalogRemote")}</p>
           {#if inv.asksPassword.length}<p class="text-meta text-warn">{t("scenarios.ansible.asksPassword")}</p>{/if}
         </div>

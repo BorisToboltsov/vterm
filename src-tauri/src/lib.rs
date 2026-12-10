@@ -582,6 +582,8 @@ pub fn run() {
             scenarios::recipes_scan,
             scenarios::recipe_save,
             scenarios::recipe_delete,
+            scenarios::project_import,
+            scenarios::project_delete,
             commands::drivers::docker_login,
             commands::drivers::set_registry_secret,
             commands::drivers::delete_registry_secret,

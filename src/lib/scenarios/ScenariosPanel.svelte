@@ -1,12 +1,13 @@
 <script lang="ts">
-  // The Scenarios panel (ADR 0071, 0072): the library — projects pinned from
-  // the file panel or found in the folders the user added, the user's recipes
-  // and playbooks («Mine», where the shipped ones are written once), the
-  // folders they added — and the runs of recipes on servers of the catalog. Not
-  // a panel of a session: it works with no tab open, like the server tree. An
-  // item picked stands beside the list in a wide panel and in its place in a
-  // narrow one; the questions (prod, delete) stand beside the panel's root,
-  // never inside its container (`panelcontainer.guard`).
+  // The Scenarios panel (ADR 0071, 0072, 0091): the library — the user's
+  // recipes and playbooks («Mine», where the shipped ones are written once),
+  // the folders they added, the projects pinned or found — in one tree with
+  // the folders the user made, and the runs of recipes on servers of the
+  // catalog. Not a panel of a session: it works with no tab open, like the
+  // server tree. This file is the frame: the header of one line, the runs, the
+  // «+» menu and the dialogs; the list itself is `LibraryTree`, the card of
+  // whatever is picked is `RecipeForm`. The questions (prod, delete) stand
+  // beside the panel's root, never inside its container (`panelcontainer.guard`).
   import { untrack } from "svelte";
   import { wideWhen } from "../actions/panelwide.svelte";
   import { tooltip } from "../actions/tooltip";
@@ -17,12 +18,17 @@
   import { hostEnv } from "../stores/hostenv.svelte";
   import {
     clearRecipeRuns,
+    deleteLibraryProject,
     deleteRecipe,
     hostDone,
+    importProjectIntoLibrary,
+    isLibraryProject,
     library,
     libraryError,
     libraryLoading,
     loadLibrary,
+    loadProjectPlaybooks,
+    projectPlaybooks,
     projectKindOf,
     recipeRuns,
     restoreShipped,
@@ -38,16 +44,25 @@
   import ContextMenu from "../ui/ContextMenu.svelte";
   import EmptyState from "../ui/EmptyState.svelte";
   import FilterField from "../ui/FilterField.svelte";
-  import GroupHeader from "../ui/GroupHeader.svelte";
   import Icon from "../ui/Icon.svelte";
   import Modal from "../ui/Modal.svelte";
   import type { OpenMenu } from "../ui/ctxmenu";
   import type { ServerProfile } from "../types";
-  import { folderName, isPinned, sanitizeSources, togglePin, type ProjectBookmark } from "./bookmarks";
-  import PlaybookDetail from "./PlaybookDetail.svelte";
+  import { folderName, isPinned, sanitizeSources, togglePin, type LibraryFolder, type ProjectBookmark } from "./bookmarks";
+  import type { ProjectKind } from "./project";
+  import LibraryTree from "./LibraryTree.svelte";
+  import RecipeForm, { type RunAsk } from "./RecipeForm.svelte";
   import { freeFileName, playbookFileName, playbookTemplate, recipeFileName, recipeTemplate } from "./recipe";
-  import { itemMatches, itemName, type LibraryItem, type LibraryRecipe } from "./recipelib";
-  import RecipeDetail, { type RunAsk } from "./RecipeDetail.svelte";
+  import { itemName, type LibraryItem, type LibraryRecipe } from "./recipelib";
+  import {
+    buildLibraryRows,
+    moveMembers,
+    projectEntries,
+    projectKey,
+    removeFolder,
+    type Pick,
+    type ProjectEntry,
+  } from "./libtree";
   import RunHosts from "./RunHosts.svelte";
 
   let {
@@ -55,9 +70,11 @@
     servers,
     connected,
     ensureSession,
+    openSessionOf = () => null,
     onOpenProject,
     onEditRecipe,
     onRunPlaybook,
+    onRunProjectPlaybook,
     onAsk,
     onNewProject,
   }: {
@@ -67,34 +84,49 @@
     connected: ReadonlySet<string>;
     /** The session a run uses on a server: an open one, or one the page opens. */
     ensureSession: EnsureSession;
+    /** A server's session that is already open, or null — without opening one. */
+    openSessionOf?: (serverId: string) => string | null;
     onOpenProject: (b: ProjectBookmark) => void;
     /** A recipe or playbook file of this computer in the editor. */
     onEditRecipe: (path: string) => void;
     /** A playbook of the library opened where it runs (a server's id, or null — this computer), its dialog open. */
     onRunPlaybook: (path: string, node: string | null, action: "check" | "run") => void;
+    /** A playbook of a project, run the project's way: its view with the run dialog open. */
+    onRunProjectPlaybook: (b: ProjectBookmark, file: string) => void;
     /** A failed server's answer to the assistant (its session). */
     onAsk?: (sessionId: string, context: string) => void;
     /** "New Ansible project" — in the folder the file panel shows. */
     onNewProject?: () => void;
   } = $props();
 
-  // The library is read when the panel is first on screen, and on "refresh".
+  // The library is read when the panel is first on screen, and on "refresh";
+  // the playbooks of the projects come with it, and again whenever the set of
+  // connected servers changes (a project on a server is read through its
+  // session, and only through one that is already open).
   let read = false;
   $effect(() => {
     if (!visible || read) return;
     read = true;
     untrack(() => {
       void hostEnv.resolve();
-      void loadLibrary();
+      void loadLibrary().then(() => loadProjectPlaybooks(openSessionOf));
+    });
+  });
+  $effect(() => {
+    if (!visible) return;
+    void connected;
+    untrack(() => {
+      void loadProjectPlaybooks(openSessionOf);
     });
   });
 
   let wide = $state(false);
   let query = $state("");
-  type Pick = { kind: "item"; id: string } | { kind: "project"; key: string } | null;
   let pick = $state<Pick>(null);
   let collapsed = $state.raw<ReadonlySet<string>>(new Set());
   let menu = $state<OpenMenu | null>(null);
+  let runsOpen = $state(false);
+  let dragGhost = $state<{ label: string; icon: "folder" | "package" | "script"; x: number; y: number } | null>(null);
 
   const lib = $derived(library());
   const all = $derived([...lib.own, ...lib.sources]);
@@ -102,39 +134,32 @@
     const p = pick;
     return p?.kind === "item" ? (all.find((r) => r.id === p.id) ?? null) : null;
   });
-  const keyOf = (b: ProjectBookmark) => `${b.serverId ?? "local"}:${b.root}`;
 
-  /** A project of the group: pinned, or found in a folder the library reads (`source`). */
-  type ProjectEntry = { b: ProjectBookmark; source: string | null };
-  const projects = $derived.by<ProjectEntry[]>(() => {
-    const pinned = settings.scenarioProjects.map((b) => ({ b, source: null }));
-    const found = lib.projects
-      .map((p) => ({ b: { kind: p.kind, root: p.root, serverId: null }, source: p.source }))
-      .filter((f) => !isPinned(settings.scenarioProjects, f.b));
-    return [...pinned, ...found];
-  });
-  const project = $derived.by(() => {
+  /** A project of the list: pinned, or found in a folder the library reads (`source`). */
+  const projects = $derived(projectEntries(settings.scenarioProjects, lib.projects));
+  const entry = $derived.by(() => {
     const p = pick;
-    return p?.kind === "project" ? (projects.find((e) => keyOf(e.b) === p.key) ?? null) : null;
+    const key = p?.kind === "project" ? p.key : p?.kind === "playbook" ? p.parent : null;
+    return key ? (projects.find((e) => projectKey(e.b) === key) ?? null) : null;
   });
+
+  const rows = $derived(
+    buildLibraryRows({
+      folders: settings.scenarioFolders,
+      members: settings.scenarioMembers,
+      projects,
+      items: all,
+      collapsed,
+      playbooks: new Map(Object.entries(projectPlaybooks())),
+      query,
+    }),
+  );
+  const total = $derived(projects.length + all.length);
+  const shownCount = $derived(rows.filter((r) => r.kind !== "playbook").length);
+
   const serverName = (id: string | null) => (id ? (servers.find((s) => s.id === id)?.alias ?? t("scenarios.project.goneServer")) : t("scenarios.project.thisComputer"));
 
-  const matches = (r: LibraryItem) => itemMatches(r, query);
-  const projectsShown = $derived(
-    projects.filter((e) => !query.trim() || `${folderName(e.b.root)} ${e.b.root}`.toLowerCase().includes(query.trim().toLowerCase())),
-  );
-  const groups = $derived.by(() => {
-    const out: { key: string; label: string; icon: "script" | "folder"; items: LibraryItem[]; source?: string }[] = [];
-    out.push({ key: "own", label: t("scenarios.group.own"), icon: "script", items: lib.own.filter(matches) });
-    for (const dir of settings.scenarioSources) {
-      out.push({ key: `src:${dir}`, label: folderName(dir), icon: "folder", items: lib.sources.filter((r) => r.dir === dir && matches(r)), source: dir });
-    }
-    return out;
-  });
-  const total = $derived(all.length + projects.length);
-  const shownCount = $derived(projectsShown.length + groups.reduce((n, g) => n + g.items.length, 0));
-
-  function toggleGroup(key: string) {
+  function toggle(key: string) {
     const next = new Set(collapsed);
     if (next.has(key)) next.delete(key);
     else next.add(key);
@@ -180,6 +205,66 @@
         .filter(Boolean)
         .join("\n"),
     );
+  }
+
+  // ── The folders of the list ───────────────────────────────────────────────
+  // A move or a removal changes only these settings: files, sources and
+  // projects stay where they are, so nothing is asked and nothing is said.
+  let folderAsk = $state<{ mode: "new"; parent: string | null } | { mode: "rename"; id: string } | null>(null);
+  let folderNameInput = $state("");
+  let folderProblem = $state("");
+  let removing = $state<LibraryFolder | null>(null);
+
+  function newFolder(parent: string | null) {
+    folderAsk = { mode: "new", parent };
+    folderNameInput = "";
+    folderProblem = "";
+  }
+
+  function renameFolder(id: string) {
+    folderAsk = { mode: "rename", id };
+    folderNameInput = settings.scenarioFolders.find((f) => f.id === id)?.name ?? "";
+    folderProblem = "";
+  }
+
+  function saveFolder() {
+    const name = folderNameInput.trim();
+    if (!name) {
+      folderProblem = t("scenarios.new.nameRequired");
+      return;
+    }
+    const ask = folderAsk;
+    folderAsk = null;
+    if (!ask) return;
+    if (ask.mode === "new") {
+      settings.scenarioFolders = [...settings.scenarioFolders, { id: crypto.randomUUID(), name, parent: ask.parent }];
+    } else {
+      settings.scenarioFolders = settings.scenarioFolders.map((f) => (f.id === ask.id ? { ...f, name } : f));
+    }
+  }
+
+  function confirmRemoveFolder() {
+    const f = removing;
+    removing = null;
+    if (!f) return;
+    const next = removeFolder(settings.scenarioFolders, settings.scenarioMembers, f.id);
+    settings.scenarioFolders = next.folders;
+    settings.scenarioMembers = next.members;
+  }
+
+  function move(keys: readonly string[], target: string | null) {
+    settings.scenarioMembers = moveMembers(settings.scenarioMembers, keys, target);
+  }
+
+  function moveFolder(id: string, target: string | null) {
+    settings.scenarioFolders = settings.scenarioFolders.map((f) => (f.id === id ? { ...f, parent: target } : f));
+  }
+
+  /** Pin or unpin: an unpinned project that was only pinned leaves the list — a found one stays. */
+  function pin(e: ProjectEntry) {
+    settings.scenarioProjects = togglePin(settings.scenarioProjects, e.b);
+    const key = projectKey(e.b);
+    if (e.source === null && ((pick?.kind === "project" && pick.key === key) || (pick?.kind === "playbook" && pick.parent === key))) pick = null;
   }
 
   // ── The library's files ───────────────────────────────────────────────────
@@ -244,11 +329,12 @@
     if (!dir) return;
     settings.scenarioSources = sanitizeSources([...settings.scenarioSources, dir]);
     await loadLibrary();
+    await loadProjectPlaybooks(openSessionOf);
   }
 
   function removeSource(dir: string) {
     settings.scenarioSources = settings.scenarioSources.filter((d) => d !== dir);
-    void loadLibrary();
+    void loadLibrary().then(() => loadProjectPlaybooks(openSessionOf));
   }
 
   async function importFiles() {
@@ -269,7 +355,12 @@
     if (done) notifySuccess(t("scenarios.import.done", { count: done }), { source: "scenarios" });
   }
 
-  /** "Add a project folder…": a folder of this computer, pinned when it is a project. */
+  // ── A project added or removed ────────────────────────────────────────────
+  /** "Add a project folder…": a folder of this computer that is a project, waiting on the choice of what to do with it. */
+  let importAsk = $state<{ dir: string; kind: ProjectKind; name: string } | null>(null);
+  let importing = $state(false);
+
+  /** "Add a project folder…": a folder of this computer; a project is asked how it lands (ADR 0095). */
   async function addProject() {
     const dir = await pickRecipeFolder(t("scenarios.addProject.pick"));
     if (!dir) return;
@@ -279,12 +370,58 @@
         notifyError(t("scenarios.addProject.notProject", { dir }), { source: "scenarios" });
         return;
       }
-      const b: ProjectBookmark = { kind, root: dir, serverId: null };
-      if (!isPinned(settings.scenarioProjects, b)) settings.scenarioProjects = togglePin(settings.scenarioProjects, b);
-      pick = { kind: "project", key: keyOf(b) };
-      notifySuccess(t("scenarios.addProject.added", { name: folderName(dir) }), { source: "scenarios" });
+      importAsk = { dir, kind, name: folderName(dir) };
     } catch (e) {
       notifyError(t("scenarios.addProject.failed", { error: String(e) }), { source: "scenarios" });
+    }
+  }
+
+  /** The choice made: a copy into the library's folder (ADR 0095), pinned there. */
+  async function importProject() {
+    const a = importAsk;
+    if (!a || importing) return;
+    importing = true;
+    try {
+      const root = await importProjectIntoLibrary(a.dir);
+      const b: ProjectBookmark = { kind: a.kind, root, serverId: null };
+      if (!isPinned(settings.scenarioProjects, b)) settings.scenarioProjects = togglePin(settings.scenarioProjects, b);
+      importAsk = null;
+      pick = { kind: "project", key: projectKey(b) };
+      await loadProjectPlaybooks(openSessionOf);
+    } catch (e) {
+      notifyError(t("scenarios.addProject.importFailed", { error: String(e) }), { source: "scenarios" });
+    } finally {
+      importing = false;
+    }
+  }
+
+  /** The choice made: the folder stays where it is, remembered by its path. */
+  function keepProject() {
+    const a = importAsk;
+    importAsk = null;
+    if (!a) return;
+    const b: ProjectBookmark = { kind: a.kind, root: a.dir, serverId: null };
+    if (!isPinned(settings.scenarioProjects, b)) settings.scenarioProjects = togglePin(settings.scenarioProjects, b);
+    pick = { kind: "project", key: projectKey(b) };
+    notifySuccess(t("scenarios.addProject.added", { name: a.name }), { source: "scenarios" });
+    void loadProjectPlaybooks(openSessionOf);
+  }
+
+  /** A project of the library's folder, asked to be deleted — its files with it. */
+  let deletingProject = $state<ProjectEntry | null>(null);
+
+  async function confirmDeleteProject() {
+    const e = deletingProject;
+    deletingProject = null;
+    if (!e) return;
+    try {
+      await deleteLibraryProject(e.b.root);
+      settings.scenarioProjects = togglePin(settings.scenarioProjects, e.b);
+      const key = projectKey(e.b);
+      if ((pick?.kind === "project" && pick.key === key) || (pick?.kind === "playbook" && pick.parent === key)) pick = null;
+      notifySuccess(t("scenarios.project.deleted", { name: folderName(e.b.root) }), { source: "scenarios" });
+    } catch (err) {
+      notifyError(t("scenarios.project.deleteFailed", { error: String(err) }), { source: "scenarios" });
     }
   }
 
@@ -306,8 +443,9 @@
       items: [
         { icon: "filePlus", label: t("scenarios.menu.newRecipe"), onSelect: () => startCreating("recipe") },
         { icon: "gearPlay", label: t("scenarios.menu.newPlaybook"), onSelect: () => startCreating("playbook") },
+        { icon: "folderPlus", label: t("scenarios.folder.new"), onSelect: () => newFolder(null) },
         { icon: "upload", label: t("scenarios.menu.import"), onSelect: () => void importFiles() },
-        { icon: "folderPlus", label: t("scenarios.menu.addSource"), onSelect: () => void addSource() },
+        { icon: "folder", label: t("scenarios.menu.addSource"), onSelect: () => void addSource() },
         { kind: "separator" as const },
         { icon: "pin", label: t("scenarios.menu.addProject"), onSelect: () => void addProject() },
         ...(onNewProject ? [{ icon: "gearPlay" as const, label: t("scenarios.menu.newProject"), onSelect: () => onNewProject?.() }] : []),
@@ -316,142 +454,98 @@
       ],
     };
   }
-
-  function setTab(next: "library" | "runs") {
-    settings.scenarioTab = next;
-  }
 </script>
 
-{#snippet itemRow(r: LibraryItem)}
-  {@const name = itemName(r)}
-  <button
-    type="button"
-    class="flex w-full items-center gap-2 px-2.5 py-1 text-left text-xs hover:bg-edge/40 {pick?.kind === 'item' && pick.id === r.id ? 'bg-accent/10' : ''}"
-    data-testid={r.kind === "playbook" ? "playbook-row" : "recipe-row"}
-    onclick={() => (pick = { kind: "item", id: r.id })}
-  >
-    {#if r.kind === "playbook"}
-      <Icon name="gearPlay" size={13} class="text-warn" />
-    {:else}
-      <Icon name="script" size={13} class={r.meta ? "text-muted" : "text-warn"} />
-    {/if}
-    <span class="min-w-0 flex-1 truncate text-text {name === r.file ? 'font-mono' : ''}">{name}</span>
-    {#if r.kind === "recipe" && !r.meta}
-      <span class="text-caption text-warn" use:tooltip={r.error ?? ""}>{t("scenarios.recipe.noHeaderShort")}</span>
-    {:else if r.kind === "playbook" && !r.book}
-      <span class="text-caption text-warn" use:tooltip={r.error ?? ""}>{t("scenarios.playbook.unreadableShort")}</span>
-    {:else if name !== r.file}
-      <span class="max-w-[45%] shrink-0 truncate font-mono text-caption text-muted">{r.file}</span>
-    {/if}
-  </button>
-{/snippet}
-
-{#snippet projectCard(entry: ProjectEntry)}
-  {@const b = entry.b}
-  <div class="space-y-2 p-3" data-testid="project-card">
-    <div class="flex items-center gap-2">
-      {#if !wide}
-        <button type="button" class="rounded p-0.5 text-muted hover:bg-edge hover:text-text" aria-label={t("scenarios.back")} onclick={() => (pick = null)}>
-          <Icon name="chevronLeft" size={14} />
-        </button>
-      {/if}
-      <Icon name={b.kind === "ansible" ? "gearPlay" : "cube"} size={15} class={b.kind === "ansible" ? "text-warn" : "text-accent"} />
-      <span class="font-mono text-sm text-text">{folderName(b.root)}</span>
-      <span class="rounded bg-edge px-1.5 text-caption text-muted">{b.kind === "ansible" ? "Ansible" : "Terraform"}</span>
-    </div>
-    <p class="break-all font-mono text-meta text-muted">{serverName(b.serverId)}:{b.root}</p>
-    {#if entry.source}<p class="text-meta text-muted">{t("scenarios.project.foundHint")}</p>{/if}
-    <p class="text-meta text-muted">{t("scenarios.project.openHint")}</p>
-    <div class="flex gap-2">
-      <button type="button" class="flex items-center gap-1 rounded border border-accent/50 bg-accent/10 px-2.5 py-1 text-xs text-accent" onclick={() => onOpenProject(b)}>
-        <Icon name="arrowRight" size={12} />{t("scenarios.project.open")}
+{#snippet head()}
+  <div class="flex shrink-0 items-center gap-1 border-b border-edge px-2 py-1">
+    {#if runsOpen}
+      <button type="button" class="rounded p-0.5 text-muted hover:bg-edge hover:text-text" aria-label={t("scenarios.back")} onclick={() => (runsOpen = false)}>
+        <Icon name="chevronLeft" size={14} />
       </button>
-      <button
-        type="button"
-        class="rounded border border-edge px-2.5 py-1 text-xs text-text hover:border-accent"
-        onclick={() => {
-          const found = entry.source !== null;
-          settings.scenarioProjects = togglePin(settings.scenarioProjects, b);
-          if (!found) pick = null;
-        }}>{entry.source ? t("scenarios.project.pin") : t("scenarios.project.unpin")}</button
-      >
-    </div>
+      <span class="truncate text-xs text-text">{t("scenarios.tab.runs")}</span>
+      {#if runs.length}
+        <button type="button" class="ml-auto rounded px-1.5 text-meta text-muted hover:bg-edge hover:text-text" onclick={clearRecipeRuns}>{t("scenarios.runs.clear")}</button>
+      {/if}
+    {:else}
+      <FilterField bind:value={query} placeholder={t("scenarios.filter")} shown={query ? shownCount : null} total={query ? total : null} class="min-w-0 flex-1" testid="scenarios-filter" />
+      <span class="flex shrink-0 items-center gap-0.5">
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded px-1.5 py-1 text-meta {running ? 'text-accent' : 'text-muted'} hover:bg-edge hover:text-text"
+          aria-label={t("scenarios.tab.runs")}
+          use:tooltip={t("scenarios.tab.runs")}
+          data-testid="scenarios-runs-tab"
+          onclick={() => (runsOpen = true)}
+        >
+          <Icon name="history" size={13} />
+          {#if wide}<span>{t("scenarios.tab.runs")}</span>{/if}
+          {#if runs.length}<span class="rounded bg-panel-alt px-1 text-caption {running ? 'text-accent' : 'text-muted'}">{running || runs.length}</span>{/if}
+        </button>
+        <button type="button" class="rounded p-1 text-muted hover:bg-edge hover:text-text" aria-label={t("scenarios.refresh")} use:tooltip={t("scenarios.refresh")} onclick={() => void loadLibrary().then(() => loadProjectPlaybooks(openSessionOf))}>
+          <Icon name="refresh" size={13} class={libraryLoading() ? "animate-spin" : ""} />
+        </button>
+        <button type="button" class="rounded p-1 text-muted hover:bg-edge hover:text-text" aria-label={t("scenarios.menu.add")} use:tooltip={t("scenarios.menu.add")} data-testid="scenarios-add" onclick={addMenu}>
+          <Icon name="plus" size={13} />
+        </button>
+      </span>
+    {/if}
   </div>
 {/snippet}
 
+{#snippet scanNotes()}
+  {#if libraryError()}
+    <p class="px-2.5 py-1 text-meta text-danger">{t("scenarios.libraryFailed", { error: libraryError() ?? "" })}</p>
+  {/if}
+  {#each lib.scan?.unreadable ?? [] as dir (dir)}
+    <p class="px-2.5 py-0.5 text-meta text-warn">{t("scenarios.sources.unreadable", { dir })}</p>
+  {/each}
+  {#if lib.notPlaybooks}
+    <p class="px-2.5 py-1 text-caption text-muted">{t("scenarios.notPlaybooks", { count: lib.notPlaybooks })}</p>
+  {/if}
+{/snippet}
+
 {#snippet detail()}
-  {#if item?.kind === "recipe"}
-    {@const recipe = item}
-    <RecipeDetail
-      {recipe}
+  {#if item || entry}
+    <RecipeForm
+      {item}
+      {entry}
+      internal={entry ? isLibraryProject(entry.b.root) : false}
+      playbookFile={pick?.kind === "playbook" ? pick.file : null}
+      playbooks={(e) => projectPlaybooks()[projectKey(e.b)]}
       {servers}
       {connected}
-      onrun={(ask) => requestRun(recipe, ask)}
-      oncopy={recipe.origin === "source" ? () => void copyToMine(recipe) : undefined}
-      onedit={() => onEditRecipe(recipe.id)}
-      ondelete={recipe.origin === "own" ? () => (deleting = recipe) : undefined}
-      onback={wide ? undefined : () => (pick = null)}
-      onask={onAsk ? askAi : undefined}
-    />
-  {:else if item?.kind === "playbook"}
-    {@const playbook = item}
-    <PlaybookDetail
-      {playbook}
-      {servers}
+      {serverName}
+      {ensureSession}
       {node}
       windows={hostEnv.isWindows}
       onnode={(n) => (settings.playbookNode = n)}
-      onrun={(action) => onRunPlaybook(playbook.id, node, action)}
-      oncopy={playbook.origin === "source" ? () => void copyToMine(playbook) : undefined}
-      onedit={() => onEditRecipe(playbook.id)}
-      ondelete={playbook.origin === "own" ? () => (deleting = playbook) : undefined}
+      onrun={(ask) => {
+        if (item?.kind === "recipe") requestRun(item, ask);
+      }}
+      onrunplaybook={(action) => {
+        if (item) onRunPlaybook(item.id, node, action);
+      }}
+      onrunprojectplaybook={onRunProjectPlaybook}
+      onopenproject={(b) => onOpenProject(b)}
+      onpin={pin}
+      onedit={item ? () => onEditRecipe(item.id) : undefined}
+      ondeleteproject={entry && isLibraryProject(entry.b.root) ? () => (deletingProject = entry) : undefined}
+      ondelete={item?.origin === "own" ? () => (deleting = item) : undefined}
       onback={wide ? undefined : () => (pick = null)}
+      onask={onAsk ? askAi : undefined}
     />
-  {:else if project}
-    {@render projectCard(project)}
   {:else}
     <EmptyState icon="listCheck" title={t("scenarios.pick")} hint={t("scenarios.pickHint")} />
   {/if}
 {/snippet}
 
 <div class="flex h-full min-h-0 flex-col @container" use:wideWhen={(w) => (wide = w)} data-testid="scenarios-panel">
-  <div class="flex shrink-0 items-center gap-1 border-b border-edge px-2 py-1" role="tablist">
-    <button
-      type="button"
-      role="tab"
-      aria-selected={settings.scenarioTab === "library"}
-      class="rounded px-2 py-0.5 text-xs {settings.scenarioTab === 'library' ? 'bg-edge text-text' : 'text-muted hover:text-text'}"
-      onclick={() => setTab("library")}>{t("scenarios.tab.library")}</button
-    >
-    <button
-      type="button"
-      role="tab"
-      aria-selected={settings.scenarioTab === "runs"}
-      class="flex items-center gap-1 rounded px-2 py-0.5 text-xs {settings.scenarioTab === 'runs' ? 'bg-edge text-text' : 'text-muted hover:text-text'}"
-      data-testid="scenarios-runs-tab"
-      onclick={() => setTab("runs")}
-    >
-      {t("scenarios.tab.runs")}
-      {#if runs.length}<span class="rounded bg-panel-alt px-1 text-caption {running ? 'text-accent' : 'text-muted'}">{running || runs.length}</span>{/if}
-    </button>
-    <span class="ml-auto flex items-center gap-0.5">
-      <button type="button" class="rounded p-1 text-muted hover:bg-edge hover:text-text" aria-label={t("scenarios.menu.add")} use:tooltip={t("scenarios.menu.add")} onclick={addMenu} data-testid="scenarios-add">
-        <Icon name="plus" size={13} />
-      </button>
-      <button type="button" class="rounded p-1 text-muted hover:bg-edge hover:text-text" aria-label={t("scenarios.refresh")} use:tooltip={t("scenarios.refresh")} onclick={() => void loadLibrary()}>
-        <Icon name="refresh" size={13} class={libraryLoading() ? "animate-spin" : ""} />
-      </button>
-    </span>
-  </div>
-
-  {#if settings.scenarioTab === "runs"}
+  {#if runsOpen}
+    {@render head()}
     <div class="min-h-0 flex-1 overflow-y-auto" data-testid="scenarios-runs">
       {#if runs.length === 0}
         <EmptyState icon="listCheck" title={t("scenarios.runs.none")} hint={t("scenarios.runs.noneHint")} />
       {:else}
-        <div class="flex justify-end px-2 pt-1">
-          <button type="button" class="rounded px-1.5 text-meta text-muted hover:bg-edge hover:text-text" onclick={clearRecipeRuns}>{t("scenarios.runs.clear")}</button>
-        </div>
         {#each runs as r (r.id)}
           {@const done = r.hosts.filter((h) => hostDone(h.state)).length}
           <section class="border-b border-edge px-2.5 py-1.5">
@@ -472,74 +566,40 @@
         {/each}
       {/if}
     </div>
-  {:else if !wide && pick && (item || project)}
+  {:else if !wide && pick && (item || entry)}
     {@render detail()}
   {:else}
     <div class="flex min-h-0 flex-1">
       <div class="flex min-h-0 min-w-0 flex-col {wide ? 'w-[40%] max-w-sm border-r border-edge' : 'flex-1'}">
-        <div class="shrink-0 px-2 py-1">
-          <FilterField bind:value={query} placeholder={t("scenarios.filter")} shown={query ? shownCount : null} total={query ? total : null} testid="scenarios-filter" />
-        </div>
-        <div class="min-h-0 flex-1 overflow-y-auto">
-          {#if libraryError()}
-            <p class="px-2.5 py-1 text-meta text-danger">{t("scenarios.libraryFailed", { error: libraryError() ?? "" })}</p>
-          {/if}
-          {#each lib.scan?.unreadable ?? [] as dir (dir)}
-            <p class="px-2.5 py-0.5 text-meta text-warn">{t("scenarios.sources.unreadable", { dir })}</p>
-          {/each}
-          {#if projectsShown.length || !query}
-            <GroupHeader label={t("scenarios.group.projects")} count={projectsShown.length} collapsed={collapsed.has("projects")} icon="gearPlay" ontoggle={() => toggleGroup("projects")} />
-            {#if !collapsed.has("projects")}
-              {#if projects.length === 0}
-                <p class="px-2.5 py-1 text-meta text-muted" data-testid="projects-empty">{t("scenarios.group.projectsEmpty")}</p>
-              {/if}
-              {#each projectsShown as e (keyOf(e.b))}
-                <button
-                  type="button"
-                  class="flex w-full items-center gap-2 px-2.5 py-1 text-left text-xs hover:bg-edge/40 {pick?.kind === 'project' && pick.key === keyOf(e.b) ? 'bg-accent/10' : ''}"
-                  data-testid="project-row"
-                  onclick={() => (pick = { kind: "project", key: keyOf(e.b) })}
-                  ondblclick={() => onOpenProject(e.b)}
-                >
-                  <Icon name={e.b.kind === "ansible" ? "gearPlay" : "cube"} size={13} class={e.b.kind === "ansible" ? "text-warn" : "text-accent"} />
-                  <span class="min-w-0 flex-1 truncate font-mono text-text">{folderName(e.b.root)}</span>
-                  <span class="truncate text-meta text-muted">{e.source ? t("scenarios.project.foundIn", { dir: folderName(e.source) }) : serverName(e.b.serverId)}</span>
-                </button>
-              {/each}
-            {/if}
-          {/if}
-          {#each groups as g (g.key)}
-            {#if g.items.length || g.source || (g.key === "own" && !query)}
-              <GroupHeader label={g.label} count={g.items.length} collapsed={collapsed.has(g.key)} icon={g.icon} hint={g.source} ontoggle={() => toggleGroup(g.key)}>
-                {#snippet actions()}
-                  {#if g.source}
-                    <button
-                      type="button"
-                      class="rounded p-0.5 text-muted hover:text-danger"
-                      aria-label={t("scenarios.sources.remove")}
-                      use:tooltip={t("scenarios.sources.remove")}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        if (g.source) removeSource(g.source);
-                      }}
-                    >
-                      <Icon name="close" size={11} />
-                    </button>
-                  {/if}
-                {/snippet}
-              </GroupHeader>
-              {#if !collapsed.has(g.key)}
-                {#if g.key === "own" && g.items.length === 0}
-                  <p class="px-2.5 py-1 text-meta text-muted">{t("scenarios.group.ownEmpty")}</p>
-                {/if}
-                {#each g.items as r (r.id)}{@render itemRow(r)}{/each}
-              {/if}
-            {/if}
-          {/each}
-          {#if lib.notPlaybooks}
-            <p class="px-2.5 py-1 text-caption text-muted">{t("scenarios.notPlaybooks", { count: lib.notPlaybooks })}</p>
-          {/if}
-        </div>
+        {@render head()}
+        {@render scanNotes()}
+        <LibraryTree
+          {rows}
+          {pick}
+          folders={settings.scenarioFolders}
+          members={settings.scenarioMembers}
+          {collapsed}
+          {query}
+          {serverName}
+          internal={isLibraryProject}
+          sources={settings.scenarioSources}
+          onRemoveSource={removeSource}
+          bind:ghost={dragGhost}
+          onmenu={(m) => (menu = m)}
+          onpick={(p) => (pick = p)}
+          ontoggle={toggle}
+          onnewfolder={newFolder}
+          onrenamefolder={renameFolder}
+          onremovefolder={(id) => (removing = settings.scenarioFolders.find((f) => f.id === id) ?? null)}
+          onedititem={(r) => onEditRecipe(r.id)}
+          oncopyitem={(r) => void copyToMine(r)}
+          ondeleteitem={(r) => (deleting = r)}
+          onmove={move}
+          onmovefolder={moveFolder}
+          onopenproject={(e) => onOpenProject(e.b)}
+          onpinproject={pin}
+          onrunplaybookfile={onRunProjectPlaybook}
+        />
       </div>
       {#if wide}
         <div class="flex min-h-0 min-w-0 flex-1 flex-col">{@render detail()}</div>
@@ -549,6 +609,14 @@
 </div>
 
 <ContextMenu {menu} onclose={() => (menu = null)} />
+
+<!-- The drag's ghost: fixed, so it stands here, beside the panel's query container. -->
+{#if dragGhost}
+  <div class="pointer-events-none fixed z-50 flex items-center gap-2 rounded border border-accent bg-panel-alt px-3 py-1.5 text-sm opacity-90 shadow-lg" style="left: {dragGhost.x + 12}px; top: {dragGhost.y + 8}px">
+    <Icon name={dragGhost.icon} size={14} />
+    <span class="max-w-56 truncate font-medium">{dragGhost.label}</span>
+  </div>
+{/if}
 
 <ConfirmDialog
   open={asking !== null}
@@ -577,6 +645,79 @@
 >
   <span class="block">{t("scenarios.confirm.deleteBody")}</span>
 </ConfirmDialog>
+
+<ConfirmDialog
+  open={removing !== null}
+  title={removing ? t("scenarios.folder.remove") : ""}
+  confirmLabel={t("scenarios.folder.remove")}
+  onconfirm={() => confirmRemoveFolder()}
+  oncancel={() => (removing = null)}
+>
+  {#if removing}
+    <span class="block">{t("scenarios.folder.removeConfirm", { name: removing.name })}</span>
+    <span class="mt-1 block text-meta text-muted">{t("scenarios.folder.removeHint")}</span>
+  {/if}
+</ConfirmDialog>
+
+<ConfirmDialog
+  open={deletingProject !== null}
+  title={t("scenarios.project.deleteFromLibrary")}
+  confirmLabel={t("scenarios.project.deleteFromLibrary")}
+  danger
+  onconfirm={() => void confirmDeleteProject()}
+  oncancel={() => (deletingProject = null)}
+>
+  {#if deletingProject}
+    <span class="block">{t("scenarios.project.deleteConfirmBody", { root: deletingProject.b.root })}</span>
+    <span class="mt-1 block text-meta text-muted">{t("scenarios.project.deleteConfirmHint")}</span>
+  {/if}
+</ConfirmDialog>
+
+<Modal open={importAsk !== null} title={t("scenarios.addProject.importTitle")} width="w-[30rem]" showClose onclose={() => (importAsk = null)}>
+  {#if importAsk}
+    <p class="break-all font-mono text-meta text-muted" data-testid="import-project-dir">{importAsk.dir}</p>
+    <p class="mt-2 text-xs text-text">{t("scenarios.addProject.importBody")}</p>
+    <p class="mt-1 text-meta text-muted">{t("scenarios.addProject.importHint")}</p>
+    <div class="mt-3 flex justify-end gap-2">
+      <button type="button" class="rounded border border-edge px-3 py-1 text-xs text-text" onclick={() => (importAsk = null)}>{t("common.cancel")}</button>
+      <button type="button" class="rounded border border-edge px-3 py-1 text-xs text-text hover:border-accent" data-testid="addproject-keep" onclick={keepProject}>
+        {t("scenarios.addProject.keepRef")}
+      </button>
+      <button
+        type="button"
+        class="rounded bg-accent px-3 py-1 text-xs text-panel disabled:opacity-50"
+        disabled={importing}
+        data-testid="addproject-import"
+        onclick={() => void importProject()}
+      >
+        {importing ? t("scenarios.addProject.importing") : t("scenarios.addProject.importCopy")}
+      </button>
+    </div>
+  {/if}
+</Modal>
+
+<Modal open={folderAsk !== null} title={folderAsk?.mode === "rename" ? t("tree.renameFolder") : t("scenarios.folder.new")} width="w-80" showClose onclose={() => (folderAsk = null)}>
+  <form
+    class="space-y-2"
+    onsubmit={(e) => {
+      e.preventDefault();
+      saveFolder();
+    }}
+  >
+    <label class="block text-xs text-muted" for="scenarios-folder-name">{t("scenarios.new.name")}</label>
+    <input
+      id="scenarios-folder-name"
+      class="w-full rounded border border-edge bg-panel px-2 py-1 text-sm text-text outline-none focus:border-accent"
+      bind:value={folderNameInput}
+      oninput={() => (folderProblem = "")}
+    />
+    {#if folderProblem}<p class="text-meta text-danger" role="alert">{folderProblem}</p>{/if}
+    <div class="flex justify-end gap-2">
+      <button type="button" class="rounded border border-edge px-3 py-1 text-xs text-text" onclick={() => (folderAsk = null)}>{t("common.cancel")}</button>
+      <button type="submit" class="rounded bg-accent px-3 py-1 text-xs text-panel">{t("common.save")}</button>
+    </div>
+  </form>
+</Modal>
 
 <Modal open={creating !== null} title={creating === "playbook" ? t("scenarios.newPlaybook.title") : t("scenarios.new.title")} width="w-96" showClose onclose={() => (creating = null)}>
   <form

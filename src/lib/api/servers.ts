@@ -132,6 +132,8 @@ export interface BackupContents {
   recordings: number | null;
   /** How many recipes of the library it carries (ADR 0071); absent in an older backup. */
   scripts?: number | null;
+  /** How many project files of the library it carries (ADR 0095); absent in an older backup. */
+  projects?: number | null;
   /** The databases of this computer (ADR 0080) — with the servers; `null` without them. */
   localDatabases?: DbProfile[] | null;
 }
@@ -155,6 +157,8 @@ export interface ImportResult {
   recordings: number | null;
   /** Recipes written into the library; `null` — none asked for or none carried. */
   scripts?: number | null;
+  /** Project files written into the library's projects folder; `null` — none asked for or none carried. */
+  projects?: number | null;
   /** Databases of this computer added; `null` — none asked for. */
   localDatabases?: number | null;
   settings: unknown | null;
@@ -170,6 +174,9 @@ export interface ExportResult {
   localDatabases: number | null;
   scripts: number | null;
   scriptsSkipped: number;
+  /** Project files of the library written; `null` — not in this kind of backup. */
+  projects: number | null;
+  projectsSkipped: number;
 }
 
 /**
@@ -190,18 +197,20 @@ export function readBackup(path: string): Promise<BackupContents> {
  * Restore a backup from `path`: write `catalog` (null — leave the servers as
  * they are), add `localDatabases` to the databases of this computer (null —
  * none; one already here stays as it is), extract the recordings when
- * `recordings` is set, and the recipes of the library when `scripts` is (a
- * recipe whose name is taken stays as it is). The backup's own server list is
- * never written as is.
+ * `recordings` is set, the recipes of the library when `scripts` is (a recipe
+ * whose name is taken stays as it is), and its projects when `projects` is (a
+ * project of a taken name lands under a suffixed one). The backup's own server
+ * list is never written as is.
  */
 export function importBackup(
   path: string,
   catalog: ImportCatalog | null,
   recordings: boolean,
   scripts = false,
+  projects = false,
   localDatabases: DbProfile[] | null = null,
 ): Promise<ImportResult> {
-  return call<ImportResult>("import_backup", { path, catalog, recordings, scripts, localDatabases });
+  return call<ImportResult>("import_backup", { path, catalog, recordings, scripts, projects, localDatabases });
 }
 
 /** Native "save as" dialog for a backup archive; returns the chosen path or null. */
