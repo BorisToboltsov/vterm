@@ -1236,9 +1236,16 @@ mod tests {
                 "{bad}"
             );
         }
-        // A named copy lands under the name given, not the source's own.
+        // A named copy lands under the name given, not the source's own. Named
+        // by its last component, not a suffix of the string: a Windows path
+        // ends in `\`, not `/`.
         let named = import_project_into(lib.path(), &root, "copy").unwrap();
-        assert!(named.root.ends_with("/copy"), "{}", named.root);
+        assert_eq!(
+            Path::new(&named.root).file_name(),
+            Some("copy".as_ref()),
+            "{}",
+            named.root
+        );
     }
 
     #[test]
