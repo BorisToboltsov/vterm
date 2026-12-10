@@ -370,6 +370,17 @@ describe("the schedules' tick (ADR 0094)", () => {
     void clearRecipeRuns();
   });
 
+  it("before the library's first read the tick starts nothing and disables nothing", async () => {
+    // A fresh store, as a window that has just opened: its library is not read yet.
+    vi.resetModules();
+    const fresh = await import("./scenarios.svelte");
+    const { settings: freshSettings } = await import("../settings/settings.svelte");
+    freshSettings.scenarioSchedules = [{ id: "sch-1", recipeId: docker.id, cron: "* * * * *", mode: "apply", elevation: "sudo", servers: ["a"], enabled: true, offWhy: null }];
+    await fresh.tickSchedules(new Date(), [server("a")], async (s) => `s-${s}`);
+    expect(env.runs).toHaveLength(0);
+    expect(freshSettings.scenarioSchedules[0].enabled).toBe(true);
+  });
+
   it("what is due runs once a minute, with the last values of the recipe; what cannot run is switched off with the reason", async () => {
     const ensure = vi.fn(async (id: string) => `s-${id}`);
     const at = new Date("2026-12-10T12:30:00");

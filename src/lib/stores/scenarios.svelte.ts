@@ -88,6 +88,8 @@ const READ_MAX = 512 * 1024;
 
 let scan = $state.raw<RecipeScan | null>(null);
 let items = $state.raw<LibraryItem[]>([]);
+/** Whether a read of the library has succeeded at least once: a schedule is judged only against a library that was read. */
+let libraryRead = false;
 let found = $state.raw<FoundProject[]>([]);
 let notPlaybooks = $state(0);
 let scanning = $state(false);
@@ -178,6 +180,7 @@ async function take(next: RecipeScan): Promise<void> {
   items = out.items;
   notPlaybooks = out.notPlaybooks;
   found = foundProjects(next);
+  libraryRead = true;
 }
 
 /** Read the library again: the app's folder and the sources of the settings; the shipped files into "Mine" first. */
@@ -713,6 +716,10 @@ let scheduleFired = $state.raw<ReadonlyMap<string, number>>(new Map());
  * with the reason said, a warn written; a missed minute is not caught up.
  */
 export async function tickSchedules(now: Date, catalog: readonly ServerProfile[], ensure: EnsureSession): Promise<void> {
+  // Before the library's first read there is nothing to judge a recipe by —
+  // disabling schedules for a library nobody has read yet would be the tick
+  // eating itself. The next minute tries again.
+  if (!libraryRead) return;
   const fired = new Map(scheduleFired);
   const due = dueSchedules(settings.scenarioSchedules, now, scheduleFired);
   // Prod is what the run flow says it is — the flag or the tag (aiexec).
