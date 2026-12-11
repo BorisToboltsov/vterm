@@ -45,6 +45,7 @@ import { closeDbDoc, dbWork, type DbWork } from "../stores/db.svelte";
 import { t } from "../i18n";
 import { settings } from "../settings/settings.svelte";
 import { isRecording } from "../stores/recordings.svelte";
+import { libraryFileSaved } from "../stores/scenarios.svelte";
 import type { Tab } from "../stores/tabs.svelte";
 import { notifyError, notifyInfo, notifySuccess } from "../stores/toasts.svelte";
 import {
@@ -459,6 +460,8 @@ export function createEditorFlow(deps: EditorDeps) {
       const stat = lineDiffStat(before, doc.content);
       markSaved(sid, doc.id, res);
       notifySuccess(t("editor.saved", { name: doc.name }), { source: "editor" });
+      // A recipe or a playbook of the library saved over: the library reads again (ADR 0092).
+      if (doc.source === "local") void libraryFileSaved(doc.path);
       // Audit trail (Phase 11 tie-in): record the edit if the session is recording.
       if (isRecording(sid)) {
         void annotateRecording(sid, t("editor.auditEdit", { path: doc.path, added: stat.added, removed: stat.removed }));

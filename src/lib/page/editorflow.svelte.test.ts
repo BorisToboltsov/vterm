@@ -26,6 +26,8 @@ const api = vi.hoisted(() => {
 vi.mock("../api", () => api);
 const toasts = vi.hoisted(() => ({ notifyError: vi.fn(), notifyInfo: vi.fn(), notifySuccess: vi.fn() }));
 vi.mock("../stores/toasts.svelte", () => toasts);
+const scenarios = vi.hoisted(() => ({ libraryFileSaved: vi.fn(async () => {}) }));
+vi.mock("../stores/scenarios.svelte", () => scenarios);
 
 import { createEditorFlow, type EditorFlow } from "./editorflow.svelte";
 import { settings } from "../settings/settings.svelte";
@@ -236,6 +238,36 @@ describe("editor flow: saving", () => {
     expect(doc("/etc/app.conf")).toMatchObject({ content: "edited", saveIssue: "permission" });
     expect(flow.sudo).toBeNull();
     cleanup();
+  });
+
+  it("a local save that landed tells the library of its file — a save on a server, or one that did not land, does not", async () => {
+    api.readLocalText.mockImplementation(async () => file("# vterm:\n#   name: A\n"));
+    const local = harness("local");
+    await local.flow.openLocal(SID, "/data/scripts/a.sh");
+    await settled();
+    api.writeLocalText.mockImplementation(async () => ({ sha256: "sha-new", size: 1, mtime: 2 }));
+    setEditorContent(SID, doc("/data/scripts/a.sh")!.id, "# vterm:\n#   name: B\n");
+    local.flow.save(SID, doc("/data/scripts/a.sh")!);
+    await settled();
+    expect(api.writeLocalText).toHaveBeenCalledWith("/data/scripts/a.sh", "# vterm:\n#   name: B\n", "lf", expect.any(String), "utf-8");
+    expect(scenarios.libraryFileSaved).toHaveBeenCalledExactlyOnceWith("/data/scripts/a.sh");
+    // A write that did not land — the file changed under it — tells nothing.
+    scenarios.libraryFileSaved.mockClear();
+    api.writeLocalText.mockRejectedValueOnce(new api.Changed("changed on disk"));
+    setEditorContent(SID, doc("/data/scripts/a.sh")!.id, "# vterm:\n#   name: C\n");
+    local.flow.save(SID, doc("/data/scripts/a.sh")!);
+    await settled();
+    expect(local.flow.conflict).not.toBeNull();
+    expect(scenarios.libraryFileSaved).not.toHaveBeenCalled();
+    // A file on a server is not this computer's: the library is not told.
+    const remote = await opened();
+    setEditorContent(SID, doc("/etc/app.conf")!.id, "b");
+    remote.flow.save(SID, doc("/etc/app.conf")!);
+    await settled();
+    expect(api.sftpWriteText).toHaveBeenCalled();
+    expect(scenarios.libraryFileSaved).not.toHaveBeenCalled();
+    remote.cleanup();
+    local.cleanup();
   });
 
   it("'save with sudo': a wrong password stays in the prompt, said there; a right one writes", async () => {

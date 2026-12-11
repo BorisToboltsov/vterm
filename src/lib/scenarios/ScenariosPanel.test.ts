@@ -64,13 +64,19 @@ vi.mock("../api", async (importOriginal) => ({
   pickRecipeFolder: vi.fn(async () => env.folder),
   connectionFiles: vi.fn(() => ({ list: async () => env.listing.map((e) => ({ ...e, path: e.name })), read: async () => "" })),
   hostOs: vi.fn(async () => "macos"),
+  readLocalText: vi.fn(async (path: string) => {
+    // «Mine» is the mock's disk, read as the backend hands text: LF only, the file's own endings apart.
+    const raw = env.mine.find((f) => `/data/scripts/${f.name}` === path)?.text;
+    if (raw === undefined) throw new Error(`no ${path}`);
+    return { content: raw.replace(/\r\n/g, "\n"), encoding: "utf-8", eol: raw.includes("\r\n") ? "crlf" : "lf", sha256: "" };
+  }),
 }));
 
 import { resolve, type MessageKey } from "../i18n";
 import { settings } from "../settings/settings.svelte";
 import type { ServerProfile } from "../types";
 import ScenariosPanel from "./ScenariosPanel.svelte";
-import { clearRecipeRuns } from "../stores/scenarios.svelte";
+import { clearRecipeRuns, libraryFileSaved } from "../stores/scenarios.svelte";
 import { shippedIn, SHIPPED_FILES, textHash } from "./recipelib";
 
 const en = (k: string) => resolve("en", k as MessageKey);
@@ -321,6 +327,50 @@ describe("Scenarios panel", () => {
     await fireEvent.click(within(detail).getByTestId("add-header"));
     expect(onEditRecipe).toHaveBeenCalledWith("/repo/plain.sh");
     expect(screen.queryByTestId("header-form")).toBeNull();
+  });
+
+  it("the description form opens from the file as it stands: a parameter removed in the editor is not the form's to show", async () => {
+    show();
+    await screen.findByText("Greet");
+    await fireEvent.click(await screen.findByText("Greet"));
+    // A parameter added in the form…
+    await fireEvent.click(within(await screen.findByTestId("recipe-form")).getByTestId("edit-params"));
+    let form = await screen.findByTestId("header-form");
+    await fireEvent.click(within(form).getByTestId("params-add"));
+    await fireEvent.input(within(form).getAllByLabelText("Variable")[1], { target: { value: "PORT" } });
+    await fireEvent.input(within(form).getAllByLabelText("Label")[1], { target: { value: "Port" } });
+    await fireEvent.click(within(form).getByTestId("header-save"));
+    await waitFor(() => expect(env.mine.find((f) => f.name === "mine.sh")!.text).toContain("#     PORT:"));
+    // …and removed by hand in the editor, which saved over the file. The form opens from the file as it stands.
+    env.mine = env.mine.map((f) => (f.name === "mine.sh" ? { name: f.name, text: f.text.replace(/^#     PORT:.*\n/m, "") } : f));
+    await fireEvent.click(within(await screen.findByTestId("recipe-form")).getByRole("button", { name: "Back to the list" }));
+    await fireEvent.contextMenu((await screen.findAllByTestId("recipe-row")).find((r) => r.textContent?.includes("Greet"))!);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Edit description…" }));
+    form = await screen.findByTestId("header-form");
+    expect(within(form).getAllByLabelText("Variable").map((el) => (el as HTMLInputElement).value)).toEqual(["WHO"]);
+  });
+
+  it("the card follows the editor: after its save the title, «Code» and the parameters are the file's — a parameter gained starts from its default, a lost one goes, what was typed stays", async () => {
+    show();
+    await screen.findByText("Greet");
+    await fireEvent.click(await screen.findByText("Greet"));
+    const card = () => screen.getByTestId("recipe-form");
+    await fireEvent.input(within(card()).getByLabelText(/Who/), { target: { value: "me" } });
+    // The editor saved over the file: the name and the body are other, a parameter is gone, one is added.
+    env.mine = env.mine.map((f) =>
+      f.name === "mine.sh" ? { name: f.name, text: "# vterm:\n#   name: Hello\n#   check: true\n#   params:\n#     PORT: { label: Port, default: 8080 }\necho hi\n" } : f,
+    );
+    await libraryFileSaved("/data/scripts/mine.sh");
+    await waitFor(() => expect(within(card()).getByTestId("detail-title")).toHaveTextContent("Hello"));
+    expect(within(card()).queryByLabelText(/Who/)).toBeNull();
+    expect((within(card()).getByLabelText("Port") as HTMLInputElement).value).toBe("8080");
+    await fireEvent.click(within(card()).getByRole("tab", { name: "Code" }));
+    expect(within(card()).getByTestId("recipe-code")).toHaveTextContent("echo hi");
+    // Another file of the library saved over: what was typed here is not touched.
+    await fireEvent.click(within(card()).getByRole("tab", { name: "Run" }));
+    await fireEvent.input(within(card()).getByLabelText("Port"), { target: { value: "9999" } });
+    await libraryFileSaved("/data/scripts/install-docker.yml");
+    expect((within(card()).getByLabelText("Port") as HTMLInputElement).value).toBe("9999");
   });
 
   it("a playbook goes to where it runs: this computer, or the server picked, which is remembered", async () => {

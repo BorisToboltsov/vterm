@@ -22,6 +22,8 @@ const env = vi.hoisted(() => ({
   iac: [] as string[][],
   showAnswer: { stdout: "", stderr: "", exitCode: 0 },
   scanSources: [] as string[][],
+  /** A read of the library that has read the files and not finished: it waits on this. */
+  scanHold: null as Promise<void> | null,
   listing: [] as { name: string; isDir: boolean }[],
   texts: {} as Record<string, string>,
   iacAnswer: (_args: string[]): { stdout: string; stderr: string; exitCode: number } => ({ stdout: "", stderr: "", exitCode: 127 }),
@@ -74,7 +76,13 @@ vi.mock("../api", () => ({
   recipesScan: vi.fn(async (sources: string[]) => {
     env.scanSources.push(sources);
     const own = [...env.mine].sort().map(([name, text]) => ({ path: `/data/scripts/${name}`, dir: "/data/scripts", name, text, modified: 0 }));
-    return { dir: "/data/scripts", files: [...own, ...env.sourceFiles], folders: env.folders, unreadable: [], skipped: 0 };
+    const scan = { dir: "/data/scripts", files: [...own, ...env.sourceFiles], folders: env.folders, unreadable: [], skipped: 0 };
+    if (env.scanHold) {
+      const hold = env.scanHold;
+      env.scanHold = null;
+      await hold;
+    }
+    return scan;
   }),
   recipeSave: vi.fn(async (name: string, text: string, replace: boolean) => {
     if (!replace && env.mine.has(name)) throw new Error("dest-exists");
@@ -86,8 +94,10 @@ vi.mock("../api", () => ({
   scenarioRunsLoad: vi.fn(async () => env.runsHistory),
   scenarioRunsSave: vi.fn(async (list: unknown[]) => void env.runsSaved.push(list)),
   readLocalText: vi.fn(async (path: string) => {
-    if (!(path in env.localTexts)) throw new Error(`no ${path}`);
-    return { content: env.localTexts[path], encoding: "utf-8", eol: "lf", sha256: "" };
+    // «Mine» is the mock's disk, read as the backend hands text: LF only, the file's own endings apart.
+    const raw = env.localTexts[path] ?? env.mine.get(path.split("/").pop() ?? "");
+    if (raw === undefined) throw new Error(`no ${path}`);
+    return { content: raw.replace(/\r\n/g, "\n"), encoding: "utf-8", eol: raw.includes("\r\n") ? "crlf" : "lf", sha256: "" };
   }),
   connectionFiles: vi.fn(() => ({
     list: async () => env.listing.map((e) => ({ ...e, path: e.name })),
@@ -105,7 +115,7 @@ vi.mock("../api", () => ({
 
 import { captureDiag } from "../api/diag";
 import type { RunRecord } from "../api";
-import { libraryRecipe, shippedText, SHIPPED_FILES } from "../scenarios/recipelib";
+import { itemName, libraryRecipe, shippedText, SHIPPED_FILES } from "../scenarios/recipelib";
 import { settings } from "../settings/settings.svelte";
 import type { ServerProfile } from "../types";
 import {
@@ -129,8 +139,10 @@ import {
   preparePlan,
   loadRunHistory,
   recipePickRequest,
+  recipeAsItStands,
   recipeRuns,
   requestRecipePick,
+  libraryFileSaved,
   saveRecipe,
   saveRecipeHeader,
   tickSchedules,
@@ -542,6 +554,114 @@ describe("a recipe's description (ADR 0092)", () => {
     await loadLibrary();
     expect(env.saves).toEqual([]);
     expect(env.mine.get("install-docker.sh")).toContain("#   name: Mine now");
+  });
+
+  it("the description is saved over the file as it stands, not over the library's last read; a file that is gone is not brought back", async () => {
+    env.mine.set("a.sh", "# vterm:\n#   name: A\n#   params:\n#     WHO: { label: Who }\nold body\n");
+    await loadLibrary();
+    const before = library().own.find((r) => r.file === "a.sh")!;
+    if (before.kind !== "recipe" || !before.meta) throw new Error("not a recipe");
+    // The editor saved over it since the library's read: the body is another now.
+    env.mine.set("a.sh", "# vterm:\n#   name: A\n#   params:\n#     WHO: { label: Who }\nnew body\n");
+    await saveRecipeHeader(before, { ...before.meta, name: "B" });
+    const written = env.mine.get("a.sh")!;
+    expect(written).toContain("#   name: B");
+    // The body is the file's — the editor's change is not undone from a remembered copy.
+    expect(written).toContain("new body");
+    expect(written).not.toContain("old body");
+    // Gone since: nothing is written over what could not be read, and why is said.
+    const after = library().own.find((r) => r.file === "a.sh")!;
+    if (after.kind !== "recipe" || !after.meta) throw new Error("not a recipe");
+    env.mine.delete("a.sh");
+    env.saves.length = 0;
+    const diag = captureDiag();
+    await expect(saveRecipeHeader(after, { ...after.meta, name: "C" })).rejects.toThrow("no /data/scripts/a.sh");
+    expect(env.saves).toEqual([]);
+    expect(diag.events().map((e) => [e.level, e.text])).toContainEqual(["warn", expect.stringContaining("a recipe's description was not saved")]);
+    diag.stop();
+  });
+
+  it("a recipe to edit is read as its file stands; one that cannot be read is the library's copy, with a warn", async () => {
+    env.mine.set("a.sh", "# vterm:\n#   name: A\n#   params:\n#     WHO: { label: Who }\nbody\n");
+    await loadLibrary();
+    const before = library().own.find((r) => r.file === "a.sh")!;
+    if (before.kind !== "recipe" || !before.meta) throw new Error("not a recipe");
+    // The editor saved over it: the parameter removed by hand is not the form's to show.
+    env.mine.set("a.sh", "# vterm:\n#   name: A\nbody\n");
+    const now = await recipeAsItStands(before);
+    if (now.kind !== "recipe" || !now.meta) throw new Error("not a recipe");
+    expect(now.meta.params).toEqual([]);
+    expect(now.meta.name).toBe("A");
+    // Gone: the library's copy stands in, and the warn says the file was not read.
+    env.mine.delete("a.sh");
+    const diag = captureDiag();
+    expect(await recipeAsItStands(before)).toBe(before);
+    expect(diag.events().map((e) => [e.level, e.text])).toContainEqual(["warn", expect.stringContaining("the recipe was not read as it stands")]);
+    diag.stop();
+  });
+
+  it("a recipe with CRLF keeps its line endings when its description is saved", async () => {
+    env.mine.set("crlf.sh", "# vterm:\r\n#   name: C\r\n#   params:\r\n#     WHO: { label: Who }\r\nbody\r\n");
+    await loadLibrary();
+    const item = library().own.find((r) => r.file === "crlf.sh")!;
+    if (item.kind !== "recipe" || !item.meta) throw new Error("not a recipe");
+    await saveRecipeHeader(item, { ...item.meta, name: "D" });
+    expect(env.mine.get("crlf.sh")).toBe("# vterm:\r\n#   name: D\r\n#   params:\r\n#     WHO: { label: Who }\r\nbody\r\n");
+  });
+});
+
+describe("the library follows the editor (ADR 0092)", () => {
+  /** What the list calls the recipe `a.sh`. */
+  const nameOf = () => {
+    const r = library().own.find((x) => x.file === "a.sh");
+    return r?.kind === "recipe" ? itemName(r) : undefined;
+  };
+
+  beforeEach(() => {
+    env.mine.clear();
+    env.mine.set("a.sh", "# vterm:\n#   name: A\nbody\n");
+    env.sourceFiles = [];
+    env.folders = [];
+    settings.scenarioSeeded = {};
+    settings.scenarioSources = [];
+    env.scanSources.length = 0;
+    env.scanHold = null;
+  });
+
+  it("a recipe or a playbook of the library's folders, saved over by the editor, is read again; another file is not the library's", async () => {
+    settings.scenarioSources = ["/repo"];
+    await loadLibrary();
+    expect(nameOf()).toBe("A");
+    // The editor saved over the recipe of «Mine».
+    env.mine.set("a.sh", "# vterm:\n#   name: A, edited\nbody\n");
+    const reads = env.scanSources.length;
+    await libraryFileSaved("/data/scripts/a.sh");
+    expect(nameOf()).toBe("A, edited");
+    expect(env.scanSources).toHaveLength(reads + 1);
+    // A playbook under a source is the library's too.
+    await libraryFileSaved("/repo/playbooks/site.yml");
+    expect(env.scanSources).toHaveLength(reads + 2);
+    // Another file — elsewhere, or not a recipe or a playbook — is not: nothing is read.
+    await libraryFileSaved("/etc/hosts");
+    await libraryFileSaved("/data/scripts/notes.txt");
+    expect(env.scanSources).toHaveLength(reads + 2);
+  });
+
+  it("a read asked for while one is in flight is not lost: it follows, and who asked waits for its end", async () => {
+    await loadLibrary();
+    const reads = env.scanSources.length;
+    // A read in flight has read the file as it was and has not finished.
+    let release!: () => void;
+    env.scanHold = new Promise<void>((r) => (release = r));
+    const first = loadLibrary();
+    // The editor saved over the recipe meanwhile, and the library is told.
+    env.mine.set("a.sh", "# vterm:\n#   name: B\nbody\n");
+    const told = libraryFileSaved("/data/scripts/a.sh");
+    release();
+    await Promise.all([first, told]);
+    expect(nameOf()).toBe("B");
+    // The one in flight and the one that follows it.
+    expect(env.scanSources).toHaveLength(reads + 2);
   });
 });
 

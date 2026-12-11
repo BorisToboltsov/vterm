@@ -13,11 +13,21 @@
 //     message, no setting carries it.
 //  6. A file of «Mine» is written over only where the seeding plan allows it —
 //     a shipped file the app wrote and nobody changed (`seedPlan`, ADR 0072) —
-//     or where the description form rewrites the header alone (`saveRecipeHeader`
-//     → `withHeader`, ADR 0092): `recipeSave` with `replace` is called by the
-//     store's save, which the panel and the page never ask to replace, by
-//     `writeShipped`, which writes only a plan of `seedPlan` or `restorePlan`,
-//     and by `saveRecipeHeader`, which writes only «Mine»'s own header.
+//     or where the description form rewrites the header alone
+//     (`saveRecipeHeader` → `withHeader`, of the file as it was just read,
+//     ADR 0092): `recipeSave` with `replace` is called by the store's save,
+//     which the panel and the page never ask to replace, by `writeShipped`,
+//     which writes only a plan of `seedPlan` or `restorePlan`, and by
+//     `saveRecipeHeader`, which writes only «Mine»'s own header.
+//  7. The schedules' tick of the page (ADR 0094) runs under `untrack`: it
+//     writes what it reads — the minutes already fired, the schedules — and a
+//     tracked tick restarted its own effect until Svelte gave up, which is how
+//     the app fell on start with «Internal Error».
+//  8. The editor's save tells the library (ADR 0092): once a local write
+//     landed, the store tells whether the file is the library's and reads
+//     again — the list and the card do not wait for «Read again». Told of a
+//     server's file, or before the write landed, the library would be read
+//     for what is not there.
 //
 // Every check is a function over source text with comments removed, and shows
 // on a mutated copy that it catches the violation it exists for.
@@ -143,10 +153,15 @@ export function overwriteViolations(store: string, callers: Record<string, strin
   }
   if (!/await recipeSave\(name, text, replace\)/.test(fnBody(c, "saveRecipe"))) out.push("the save does not pass on its caller's replace");
   // The description form (ADR 0092): the one write over a file of «Mine»
-  // besides the seeding — its text is withHeader's and its file is «Mine»'s,
+  // besides the seeding — its text is withHeader's of the file as it was just
+  // read, never the library's copy (the editor may have saved over it since),
   // checked before anything is written.
   const headerBody = fnBody(c, "saveRecipeHeader");
-  if (!/const header = withHeader\(item\.text, meta\)/.test(headerBody)) out.push("the description form does not write withHeader's text");
+  const readBody = fnBody(c, "readRecipeFile");
+  if (!headerBody.includes("withHeader(")) out.push("the description form does not write withHeader's text");
+  else if (!headerBody.includes("const header = withHeader(await readRecipeFile(item), meta)") || !/await readLocalText\(item\.id, 64 \* 1024\)/.test(readBody)) {
+    out.push("the description form writes the library's copy, not the file as it stands");
+  }
   const originAt = headerBody.indexOf('item.origin !== "own"');
   if (originAt < 0 || originAt > headerBody.indexOf("recipeSave(")) out.push("the description form writes before it knows the file is «Mine»'s");
   for (const args of callArgs(c, "writeShipped")) {
@@ -177,10 +192,41 @@ export function passwordViolations(store: string, panel: string): string[] {
   return out;
 }
 
+/**
+ * Each call of the tick in `src` sits in a statement under `untrack` — the
+ * statement is what stands since the previous `;`.
+ */
+export function tickViolations(src: string): string[] {
+  const c = code(src);
+  const out: string[] = [];
+  for (const m of c.matchAll(/\btickSchedules\(/g)) {
+    const head = c.slice(0, m.index);
+    const statement = head.slice(head.lastIndexOf(";") + 1);
+    if (!/\buntrack\(/.test(statement)) out.push(`the schedules' tick reads tracked: ${statement.trim().slice(-50)}tickSchedules(`);
+  }
+  return out;
+}
+
+/** The editor's save tells the library once its local write landed, and the store reads again for a file of the library's folders. */
+export function editorSaveViolations(editor: string, store: string): string[] {
+  const out: string[] = [];
+  const write = fnBody(code(editor), "write");
+  const told = write.indexOf("libraryFileSaved(doc.path)");
+  const landed = write.indexOf("markSaved(");
+  if (told < 0) out.push("the editor's save does not tell the library");
+  else {
+    if (!/if \(doc\.source === "local"\) void libraryFileSaved\(doc\.path\)/.test(write)) out.push("the library is told of a file that is not this computer's");
+    if (landed < 0 || told < landed) out.push("the library is told before the write landed");
+  }
+  if (!/loadLibrary\(\)/.test(fnBody(code(store), "libraryFileSaved"))) out.push("a file of the library's folders does not make the library read again");
+  return out;
+}
+
 const VIEW = "src/lib/scenarios/ProjectView.svelte";
 const STORE = "src/lib/stores/scenarios.svelte.ts";
 const PANEL = "src/lib/scenarios/ScenariosPanel.svelte";
 const PAGE = "src/routes/+page.svelte";
+const EDITOR = "src/lib/page/editorflow.svelte.ts";
 const all = Object.fromEntries(
   readdirSync(DIR)
     .filter((f) => /\.(svelte|ts)$/.test(f) && !f.endsWith(".test.ts"))
@@ -205,6 +251,12 @@ describe("scenarios guard", () => {
   });
   it("a file of «Mine» is written over only where the seeding plan allows it", () => {
     expect(overwriteViolations(read(STORE), { [PANEL]: read(PANEL), [PAGE]: read(PAGE) })).toEqual([]);
+  });
+  it("the schedules' tick reads untracked", () => {
+    expect(tickViolations(read(PAGE))).toEqual([]);
+  });
+  it("the editor's save tells the library once its write landed", () => {
+    expect(editorSaveViolations(read(EDITOR), read(STORE))).toEqual([]);
   });
 });
 
@@ -269,11 +321,36 @@ describe("scenarios guard — catches what it exists for", () => {
     );
     expect(overwriteViolations(mutate(store, "const plan = seedPlan(", "const plan = everything("), {})).toContain("the seeding plan is not seedPlan's");
     // The description form writes a text of its own making, or one it did not check was «Mine»'s.
-    expect(overwriteViolations(mutate(store, "const header = withHeader(item.text, meta);", 'const header = `${meta.name}\\n${item.text}`;'), {})).toContain(
+    expect(overwriteViolations(mutate(store, "const header = withHeader(await readRecipeFile(item), meta);", 'const header = `${meta.name}\\n${item.text}`;'), {})).toContain(
       "the description form does not write withHeader's text",
+    );
+    // The body of the library's last read: what the editor saved since would be undone.
+    expect(overwriteViolations(mutate(store, "withHeader(await readRecipeFile(item), meta)", "withHeader(item.text, meta)"), {})).toContain(
+      "the description form writes the library's copy, not the file as it stands",
+    );
+    expect(overwriteViolations(mutate(store, "await readLocalText(item.id, 64 * 1024)", "Promise.resolve(item.text)"), {})).toContain(
+      "the description form writes the library's copy, not the file as it stands",
     );
     expect(overwriteViolations(store.replace('  if (item.origin !== "own") throw new Error("not a recipe of Mine");\n', ""), {})).toContain(
       "the description form writes before it knows the file is «Mine»'s",
+    );
+  });
+
+  it("a tick that tracks what it writes", () => {
+    const page = read(PAGE);
+    expect(tickViolations(mutate(page, "untrack(() => void tickSchedules(", "void tickSchedules("))).toEqual([expect.stringContaining("the schedules' tick reads tracked")]);
+    // `untrack` of another statement is not the tick's.
+    expect(tickViolations(mutate(page, "untrack(() => void tickSchedules(", "untrack(() => library()); void tickSchedules("))).toHaveLength(1);
+  });
+
+  it("a save that does not tell the library, tells it too early or of a server's file, or a store that does not read again", () => {
+    const editor = read(EDITOR);
+    const told = 'if (doc.source === "local") void libraryFileSaved(doc.path);\n';
+    expect(editorSaveViolations(mutate(editor, told, ""), read(STORE))).toEqual(["the editor's save does not tell the library"]);
+    expect(editorSaveViolations(mutate(editor, "markSaved(sid, doc.id, res);\n", ""), read(STORE))).toContain("the library is told before the write landed");
+    expect(editorSaveViolations(mutate(editor, told, "void libraryFileSaved(doc.path);\n"), read(STORE))).toContain("the library is told of a file that is not this computer's");
+    expect(editorSaveViolations(editor, mutate(read(STORE), "? loadLibrary() : Promise.resolve()", "? Promise.resolve() : Promise.resolve()"))).toContain(
+      "a file of the library's folders does not make the library read again",
     );
   });
 });
