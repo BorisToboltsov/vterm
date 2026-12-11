@@ -21,6 +21,7 @@
   // line itself.
   import { tooltip } from "../actions/tooltip";
   import { isProdServer } from "../ai/aiexec";
+  import { untrack } from "svelte";
   import { t } from "../i18n";
   import { settings } from "../settings/settings.svelte";
   import { recipeRuns, type EnsureSession, type RecipeRunRecord, type RunHost } from "../stores/scenarios.svelte";
@@ -29,7 +30,7 @@
   import PasswordInput from "../ui/PasswordInput.svelte";
   import FilterField from "../ui/FilterField.svelte";
   import { folderName } from "./bookmarks";
-  import { valuesProblem, type RecipeMode } from "./recipe";
+  import { valuesProblem, type RecipeMode, type RecipeParam } from "./recipe";
   import { itemDescription, itemName, type LibraryItem } from "./recipelib";
   import type { ProjectEntry } from "./libtree";
   import RunHosts from "./RunHosts.svelte";
@@ -131,13 +132,22 @@
   let seen = "";
   $effect.pre(() => {
     const id = item?.id ?? "";
-    if (id === seen) return;
-    seen = id;
     const meta = item?.kind === "recipe" ? item.meta : null;
     const last = meta ? settings.scenarioValues[id] ?? {} : {};
-    values = Object.fromEntries(
-      (meta?.params ?? []).map((p) => [p.name, last[p.name] !== undefined && last[p.name] !== "" ? last[p.name] : p.default]),
-    );
+    const start = (p: RecipeParam): string => (last[p.name] !== undefined && last[p.name] !== "" ? last[p.name] : p.default);
+    if (id === seen) {
+      // The same recipe, read again — the editor may have saved over it (ADR 0092): a parameter
+      // the file gained starts as a new card's would, a lost one takes its value away; what was
+      // typed stays. Read untracked: the card does not depend on what it writes here.
+      untrack(() => {
+        for (const p of meta?.params ?? []) if (!(p.name in values)) values[p.name] = start(p);
+        const names = new Set((meta?.params ?? []).map((p) => p.name));
+        for (const k of Object.keys(values)) if (!names.has(k)) delete values[k];
+      });
+      return;
+    }
+    seen = id;
+    values = Object.fromEntries((meta?.params ?? []).map((p) => [p.name, start(p)]));
     elevation = meta ? settings.scenarioElevation[id] ?? (meta.sudo ? "sudo" : "user") : "user";
     picked = item ? [...(settings.scenarioTargets[id] ?? [])] : [];
     mode = item?.kind === "recipe" && item.meta?.check ? "check" : "apply";

@@ -29,6 +29,7 @@
     loadLibrary,
     loadProjectPlaybooks,
     loadRunHistory,
+    recipeAsItStands,
     recipePickRequest,
     requestRecipePick,
     projectPlaybooks,
@@ -108,10 +109,12 @@
     onNewProject?: () => void;
   } = $props();
 
-  // The library is read when the panel is first on screen, and on "refresh";
-  // the playbooks of the projects come with it, and again whenever the set of
-  // connected servers changes (a project on a server is read through its
-  // session, and only through one that is already open).
+  // The library is read when the panel is first on screen, and on "refresh" —
+  // and when the editor saved over a recipe or a playbook of the library, by
+  // the store (`libraryFileSaved`), which the list and the card follow; the
+  // playbooks of the projects come with the panel's own reads, and again
+  // whenever the set of connected servers changes (a project on a server is
+  // read through its session, and only through one that is already open).
   let read = false;
   $effect(() => {
     if (!visible || read) return;
@@ -359,12 +362,13 @@
     return r.meta ?? { name: r.file.replace(/\.sh$/i, ""), description: "", os: [], sudo: false, check: false, params: [] };
   });
 
-  function editHeader(r: LibraryRecipe) {
+  /** The description is edited as the file stands now — the editor may have saved over it since the library's last read. */
+  async function editHeader(r: LibraryRecipe) {
     if (r.origin !== "own") {
       onEditRecipe(r.id);
       return;
     }
-    editing = r;
+    editing = await recipeAsItStands(r);
   }
 
   async function saveHeader(meta: RecipeMeta) {
@@ -608,7 +612,7 @@
       onopenproject={(b) => onOpenProject(b)}
       onpin={pin}
       onedit={item ? () => onEditRecipe(item.id) : undefined}
-      oneditheader={item?.kind === "recipe" ? () => editHeader(item) : undefined}
+      oneditheader={item?.kind === "recipe" ? () => void editHeader(item) : undefined}
       ondeleteproject={entry && isLibraryProject(entry.b.root) ? () => (deletingProject = entry) : undefined}
       ondelete={item?.origin === "own" ? () => (deleting = item) : undefined}
       onback={wide ? undefined : () => (pick = null)}
@@ -722,7 +726,7 @@
           onrenamefolder={renameFolder}
           onremovefolder={(id) => (removing = settings.scenarioFolders.find((f) => f.id === id) ?? null)}
           onedititem={(r) => onEditRecipe(r.id)}
-          oneditheaderitem={editHeader}
+          oneditheaderitem={(r) => void editHeader(r)}
           oncopyitem={(r) => void copyToMine(r)}
           ondeleteitem={(r) => (deleting = r)}
           onmove={move}

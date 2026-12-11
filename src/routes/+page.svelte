@@ -704,12 +704,16 @@
     return key.startsWith("folder:") ? nameOf(key.slice(7)) : key;
   };
 
-  /** The schedules' tick (ADR 0094): one timer a minute, the main window alone — a missed minute is not caught up. */
+  /**
+   * The schedules' tick (ADR 0094): one timer a minute, the main window alone — a missed minute
+   * is not caught up. The tick reads untracked: it writes what it reads (the minutes already
+   * fired, the schedules), and tracked it restarted this effect until Svelte gave up.
+   */
   $effect(() => {
     if (!isMainWindow) return;
     void library();
     void servers;
-    const tick = () => void tickSchedules(new Date(), servers, sessionForServer);
+    const tick = () => untrack(() => void tickSchedules(new Date(), servers, sessionForServer));
     tick();
     const timer = setInterval(tick, 60_000);
     return () => clearInterval(timer);

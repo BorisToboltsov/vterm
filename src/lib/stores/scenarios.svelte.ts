@@ -56,8 +56,10 @@ import { dueSchedules, minuteKey, resolveScheduleServers, scheduleProblem } from
 import {
   foundProjects,
   isPlaybookFile,
+  isRecipeFile,
   itemName,
   libraryItems,
+  libraryRecipe,
   restorePlan,
   seedPlan,
   type FoundProject,
@@ -94,6 +96,10 @@ let found = $state.raw<FoundProject[]>([]);
 let notPlaybooks = $state(0);
 let scanning = $state(false);
 let scanError = $state<string | null>(null);
+/** The read in flight. */
+let reading: Promise<void> | null = null;
+/** A read was asked for while one was in flight: that one may have started before what asks now was written. */
+let again = false;
 
 export interface Library {
   /** The app's folder ("Mine"): recipes and playbooks. */
@@ -183,20 +189,49 @@ async function take(next: RecipeScan): Promise<void> {
   libraryRead = true;
 }
 
-/** Read the library again: the app's folder and the sources of the settings; the shipped files into "Mine" first. */
-export async function loadLibrary(): Promise<void> {
-  if (scanning) return;
+/**
+ * Read the library again: the app's folder and the sources of the settings;
+ * the shipped files into "Mine" first. One read at a time — one asked for
+ * while another is in flight follows it, and who asked waits for the end.
+ */
+export function loadLibrary(): Promise<void> {
+  if (reading) {
+    again = true;
+    return reading;
+  }
+  reading = readLibrary().finally(() => {
+    reading = null;
+  });
+  return reading;
+}
+
+async function readLibrary(): Promise<void> {
   scanning = true;
   try {
-    let next = await recipesScan(settings.scenarioSources);
-    if (await seedShipped(next)) next = await recipesScan(settings.scenarioSources);
-    await take(next);
-    scanError = null;
+    do {
+      again = false;
+      let next = await recipesScan(settings.scenarioSources);
+      if (await seedShipped(next)) next = await recipesScan(settings.scenarioSources);
+      await take(next);
+      scanError = null;
+    } while (again);
   } catch (e) {
     scanError = String(e);
   } finally {
     scanning = false;
   }
+}
+
+/**
+ * The editor saved the local file `path` (ADR 0092): a recipe or a playbook
+ * that lies where the library reads — its own folder or a source's — and the
+ * library reads again, so that the list and the card stand by the file and not
+ * by their last read. Another file is not the library's: nothing is read.
+ */
+export function libraryFileSaved(path: string): Promise<void> {
+  const name = path.split(/[\\/]/).pop() ?? path;
+  if (!isRecipeFile(name) && !isPlaybookFile(name)) return Promise.resolve();
+  return [scan?.dir, ...settings.scenarioSources].some((dir) => insideDir(path, dir ?? "")) ? loadLibrary() : Promise.resolve();
 }
 
 /** "Bring back the shipped ones": every shipped file "Mine" lacks, in the reader's language. The number written. */
@@ -217,15 +252,18 @@ export async function saveRecipe(name: string, text: string, replace = false): P
 }
 
 /**
- * Rewrite the header of a recipe of "Mine" from its form; the body stays as it
- * was (ADR 0092). The one place besides the seeding that may write over a file
- * of "Mine" (`scenarios.guard`): a source folder is the user's, and is edited
- * in the editor alone.
+ * Rewrite the header of a recipe of "Mine" from its form (ADR 0092). The one
+ * place besides the seeding that may write over a file of "Mine"
+ * (`scenarios.guard`): a source folder is the user's, and is edited in the
+ * editor alone. The body is the file's as it stands — read here, not taken
+ * from the library's last read: the editor may have saved over the file since,
+ * and a remembered body would undo what it wrote. Not readable — nothing is
+ * written: a file that is gone is not brought back.
  */
 export async function saveRecipeHeader(item: LibraryRecipe, meta: RecipeMeta): Promise<void> {
   if (item.origin !== "own") throw new Error("not a recipe of Mine");
-  const header = withHeader(item.text, meta);
   try {
+    const header = withHeader(await readRecipeFile(item), meta);
     await recipeSave(item.file, header, true);
   } catch (e) {
     diag.warn(SOURCE, "a recipe's description was not saved", { file: item.file, error: String(e) }, { code: "recipe-header" });
@@ -233,6 +271,32 @@ export async function saveRecipeHeader(item: LibraryRecipe, meta: RecipeMeta): P
   }
   diag.info(SOURCE, "a recipe's description was saved", { file: item.file });
   await loadLibrary();
+}
+
+/**
+ * The text of a recipe's file as it stands now. `read_local_text` hands the
+ * text with LF and the file's line endings apart: they are put back, so that
+ * a CRLF file keeps them (ADR 0092).
+ */
+async function readRecipeFile(item: LibraryRecipe): Promise<string> {
+  const file = await readLocalText(item.id, 64 * 1024);
+  return file.eol === "crlf" ? file.content.replace(/\n/g, "\r\n") : file.content;
+}
+
+/**
+ * The recipe as its file stands now, for its description to be edited
+ * (ADR 0092): read again, whatever the library read last — the editor may
+ * have saved over it since. Not readable — gone, or not a text any more — the
+ * library's copy stands in, and a warn; the save reads the file again, and
+ * writes over nothing it could not read.
+ */
+export async function recipeAsItStands(item: LibraryRecipe): Promise<LibraryRecipe> {
+  try {
+    return libraryRecipe(item.origin, item.file, item.dir, item.id, await readRecipeFile(item));
+  } catch (e) {
+    swallowed(SOURCE, "the recipe was not read as it stands", e, "warn");
+    return item;
+  }
 }
 
 /** Delete a recipe or a playbook of the app's folder and read the library again. */
