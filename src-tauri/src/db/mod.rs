@@ -20,6 +20,8 @@
 pub mod my;
 pub mod net;
 pub mod pg;
+pub mod redis;
+pub mod rediscmd;
 pub mod relay;
 pub mod sql;
 
@@ -231,6 +233,7 @@ impl Rows {
 pub(crate) enum Driver {
     Pg(pg::Pg),
     My(my::My),
+    Redis(redis::Redis),
 }
 
 /// Why no connection was made. A refusal of the app's own is a command's
@@ -267,11 +270,13 @@ pub(crate) fn no_answer() -> AppError {
     ))
 }
 
-/// How a running statement is stopped: a connection of its own to the same place.
+/// How a running statement is stopped: a connection of its own to the same
+/// place — or nothing, for the server that cannot be stopped (ADR 0098).
 #[derive(Clone)]
 pub(crate) enum Canceller {
     Pg(tokio_postgres::CancelToken, Target),
     My(my::Killer),
+    Redis,
 }
 
 impl Canceller {
@@ -279,6 +284,15 @@ impl Canceller {
         match self {
             Canceller::Pg(token, target) => pg::cancel(token, target).await,
             Canceller::My(killer) => killer.kill().await,
+            // A Redis command runs to its end on the server whatever we do;
+            // the answer is read and dropped if it outlives the window.
+            Canceller::Redis => {
+                tracing::debug!(
+                    source = "db",
+                    "a Redis command was not stopped: it runs to its end on the server"
+                );
+                Ok(())
+            }
         }
     }
 }
@@ -385,6 +399,7 @@ impl Driver {
         match self {
             Driver::Pg(_) => crate::model::DbKind::Postgres,
             Driver::My(_) => crate::model::DbKind::Mysql,
+            Driver::Redis(_) => crate::model::DbKind::Redis,
         }
     }
 }
@@ -402,6 +417,8 @@ impl Inner {
         let setting = match &mut self.driver {
             Driver::Pg(pg) => pg.quote_setting().await,
             Driver::My(my) => my.quote_setting().await,
+            // Redis has no quotes to learn: a command is argv, not SQL.
+            Driver::Redis(_) => None,
         };
         if let Some(v) = setting {
             self.mode = sql::Mode::parse(self.driver.kind(), &v);
@@ -414,11 +431,58 @@ impl Inner {
     }
 }
 
+/// One Redis command through the connection (ADR 0098): the state commands are
+/// refused before anything is sent, then [`rediscmd::check`] judges the one
+/// command the text may hold, and only then does the driver see it. Read-only
+/// is the list: `safe` runs, the rest asks — with no server mode behind it,
+/// the list is all there is.
+async fn run_redis(
+    redis: &mut redis::Redis,
+    read_only: bool,
+    text: &str,
+    cap: usize,
+    writable: bool,
+) -> (Option<String>, AppResult<Outcome>) {
+    let upper = rediscmd::upper_argv(text);
+    if let Some(name) = rediscmd::state_command(&upper) {
+        return (None, Err(AppError::DbRedisState(name)));
+    }
+    let checked = rediscmd::check(crate::model::DbKind::Redis, text);
+    if checked.count > 1 {
+        return (None, Err(AppError::DbManyStatements));
+    }
+    if read_only && !checked.safe && !writable {
+        return (None, Err(AppError::DbReadOnly));
+    }
+    let argv = rediscmd::argv(text);
+    if argv.is_empty() {
+        // Nothing to send: said as an answer, not a refusal.
+        return (
+            None,
+            Ok(Outcome::failed(
+                SqlError {
+                    message: "ERR empty command".into(),
+                    detail: None,
+                    hint: None,
+                    code: "ERR".into(),
+                    position: None,
+                },
+                std::time::Instant::now(),
+            )),
+        );
+    }
+    let said = (!checked.safe).then(|| checked.audit.clone());
+    let out = redis.run(&argv, cap, checked.read).await;
+    (said, out)
+}
+
 /// One open database connection, tied to the tab it was opened from.
 pub struct Conn {
     pub session: String,
     pub read_only: bool,
     pub prod: bool,
+    /// The kind it speaks: the recording's tag comes of it (`sql`, `redis`).
+    kind: crate::model::DbKind,
     inner: tokio::sync::Mutex<Inner>,
     canceller: Canceller,
     busy: AtomicBool,
@@ -440,8 +504,9 @@ impl Conn {
         driver: Driver,
         canceller: Canceller,
     ) -> Conn {
+        let kind = driver.kind();
         let mut inner = Inner {
-            mode: sql::Mode::of(driver.kind()),
+            mode: sql::Mode::of(kind),
             driver,
             tx: Tx::None,
         };
@@ -450,10 +515,16 @@ impl Conn {
             session,
             read_only,
             prod,
+            kind,
             inner: tokio::sync::Mutex::new(inner),
             canceller,
             busy: AtomicBool::new(false),
         }
+    }
+
+    /// The kind this connection speaks — the recording's tag comes of it.
+    pub fn kind(&self) -> crate::model::DbKind {
+        self.kind
     }
 
     fn take(&self) -> AppResult<Busy<'_>> {
@@ -478,6 +549,9 @@ impl Conn {
         };
         let mut inner = self.inner.lock().await;
         let kind = inner.driver.kind();
+        if let Driver::Redis(redis) = &mut inner.driver {
+            return run_redis(redis, self.read_only, text, cap, writable).await;
+        }
         let checked = sql::check(kind, inner.mode, text);
         let how = match admit(kind, self.read_only, writable, inner.tx, cap, &checked) {
             Ok(how) => how,
@@ -487,11 +561,13 @@ impl Conn {
         let mut out = match &mut inner.driver {
             Driver::Pg(pg) => pg.run(text, how, &self.canceller).await,
             Driver::My(my) => my.run(text, how, &self.canceller).await,
+            Driver::Redis(_) => unreachable!("taken above"),
         };
         if let Ok(o) = &mut out {
             inner.tx = match &inner.driver {
                 Driver::Pg(_) => tx_after(inner.tx, &checked, o.error.is_none()),
                 Driver::My(my) => my.tx().unwrap_or(inner.tx),
+                Driver::Redis(_) => unreachable!("taken above"),
             };
             // A rollback takes a setting back as well.
             let ends = matches!(checked.effect, sql::Effect::Close | sql::Effect::Recover);
@@ -520,7 +596,10 @@ impl Conn {
         let kind = inner.driver.kind();
         let checked: Vec<sql::Checked> = statements
             .iter()
-            .map(|s| sql::check(kind, inner.mode, s))
+            .map(|s| match kind {
+                crate::model::DbKind::Redis => rediscmd::check(kind, s),
+                _ => sql::check(kind, inner.mode, s),
+            })
             .collect();
         if let Err(e) = admit_edits(self.read_only, writable, inner.tx, &checked) {
             return (None, Err(e));
@@ -535,6 +614,9 @@ impl Conn {
         let out = match &mut inner.driver {
             Driver::Pg(pg) => pg.apply(statements, self.read_only).await,
             Driver::My(my) => my.apply(statements, self.read_only).await,
+            // Redis edits (ADR 0099): one command after another, stopping at
+            // the first error — no transaction to hold them together.
+            Driver::Redis(redis) => Ok(redis_apply(redis, statements).await),
         };
         (said, out)
     }
@@ -545,6 +627,23 @@ impl Conn {
             return Ok(());
         }
         self.canceller.cancel().await
+    }
+
+    /// One typed round of the app's own over a Redis connection (ADR 0099):
+    /// under the busy flag, the second refused, on the same locked driver a
+    /// statement runs on. Reads alone; a write goes through `run`/`apply`.
+    pub async fn redis_round<T>(
+        &self,
+        work: impl for<'a> FnOnce(
+            &'a mut redis::Redis,
+        ) -> futures_util::future::BoxFuture<'a, Result<T, AppError>>,
+    ) -> AppResult<T> {
+        let _busy = self.take()?;
+        let mut inner = self.inner.lock().await;
+        match &mut inner.driver {
+            Driver::Redis(r) => work(r).await,
+            _ => Err(AppError::DbClosed),
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -570,6 +669,54 @@ pub(crate) fn admit_edits(
         return Err(AppError::DbTxOpen);
     }
     Ok(())
+}
+
+/// Apply Redis edits (ADR 0099): the commands run one after another, the first
+/// error stops the rest. An integer answer counts what its command did; the
+/// forms of these commands are judged before they ever get here (`admit_edits`).
+async fn redis_apply(redis: &mut redis::Redis, statements: &[String]) -> Applied {
+    let mut changed = Vec::new();
+    for (i, text) in statements.iter().enumerate() {
+        let argv = rediscmd::argv(text);
+        match redis.typed(&argv).await {
+            Err(_) => {
+                return Applied {
+                    changed,
+                    failure: Some(ApplyFailure {
+                        statement: Some(i as u32 + 1),
+                        changed: None,
+                        error: None,
+                    }),
+                }
+            }
+            Ok(redis::Value::Int(n)) => changed.push(n as u64),
+            Ok(redis::Value::Simple(_)) => changed.push(1),
+            Ok(redis::Value::Error(text)) => {
+                return Applied {
+                    changed,
+                    failure: Some(ApplyFailure {
+                        statement: Some(i as u32 + 1),
+                        changed: None,
+                        error: Some(redis::refused(&text)),
+                    }),
+                }
+            }
+            Ok(_) => {
+                return Applied {
+                    changed,
+                    failure: Some(ApplyFailure {
+                        statement: Some(i as u32 + 1),
+                        changed: Some(0),
+                        error: None,
+                    }),
+                }
+            }
+        }
+    }
+    Applied {
+        changed,
+        failure: None,
+    }
 }
 
 /// A connection let go of with a statement running: the server is told to stop
@@ -628,11 +775,18 @@ impl Dbs {
 /// A profile as the window or an archive gave it, checked: an id, an address
 /// and a user on one line each — they reach a keychain account, an SSH channel,
 /// a login, and the argv of the user's own client, where a leading `-` would be
-/// an option.
+/// an option. A Redis profile's `database` is a logical database's number:
+/// digits alone.
 pub fn check_profile(p: &crate::model::DbProfile) -> AppResult<()> {
     let one_line = |s: &str| !s.contains(['\n', '\r', '\0']);
     let value = |s: &str| one_line(s) && !s.trim_start().starts_with('-');
     let host = p.host.trim();
+    let database_ok = match p.kind {
+        crate::model::DbKind::Redis => {
+            !p.database.is_empty() && p.database.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => true,
+    };
     let ok = !p.id.is_empty()
         && p.id.len() <= 64
         && p.id
@@ -648,6 +802,7 @@ pub fn check_profile(p: &crate::model::DbProfile) -> AppResult<()> {
         && value(&p.user)
         && p.database.len() <= 256
         && value(&p.database)
+        && database_ok
         && p.name.len() <= 200
         && one_line(&p.name)
         && p.container.as_deref().is_none_or(|c| {
@@ -947,6 +1102,130 @@ mod tests {
         ));
     }
 
+    /// A Redis connection over the fake server, for the tests of what the
+    /// backend holds on its own. `NotOpened` prints nothing, by design.
+    fn redis_over<T>(
+        reply: impl Fn(&[String]) -> Vec<u8> + Send + Sync + 'static,
+        read_only: bool,
+        body: impl FnOnce(Conn, Arc<Mutex<Vec<String>>>) -> futures_util::future::BoxFuture<'static, T>,
+    ) -> T {
+        let (target, profile, asked) = fake::redis(fake::redis_reply(reply));
+        // Connect, open and the body share one runtime turn: the fake server
+        // is a task of it, and a fresh runtime per call would drop it.
+        fake::block_on(async move {
+            let opened = match redis::connect(&target, &profile, None).await {
+                Ok(o) => o,
+                Err(_) => panic!("the fake server did not connect"),
+            };
+            let conn = Conn::open(
+                "sid".into(),
+                read_only,
+                false,
+                Driver::Redis(opened.redis),
+                Canceller::Redis,
+            )
+            .await;
+            body(conn, asked).await
+        })
+    }
+
+    #[test]
+    fn read_only_is_a_list_of_commands_for_redis_whatever_the_window_asked() {
+        redis_over(
+            |argv: &[String]| match argv.first().map(String::as_str) {
+                Some("GET") => b"$2\r\nhi\r\n".to_vec(),
+                _ => b"+OK\r\n".to_vec(),
+            },
+            true,
+            |conn, asked| {
+                Box::pin(async move {
+                    let heard = || asked.lock().expect("asked").clone();
+                    let before = heard();
+                    // A change on a read-only connection asks first; nothing reaches the server.
+                    assert!(matches!(
+                        conn.run("SET k v", 10, false).await.1,
+                        Err(AppError::DbReadOnly)
+                    ));
+                    assert_eq!(heard(), before, "the server heard a refused command");
+                    // The list holds, the server has no mode: an unknown command asks too.
+                    assert!(matches!(
+                        conn.run("JSON.GET k", 10, false).await.1,
+                        Err(AppError::DbReadOnly)
+                    ));
+                    // A reading command runs as it is.
+                    let got = conn.run("GET k", 10, false).await.1.expect("ran");
+                    assert_eq!(got.rows[0][0].as_deref(), Some("hi"));
+                    assert!(heard().contains(&"GET k".to_string()));
+                    // Agreed to, a change runs — once, and the answer says what it changed.
+                    let (said, done) = conn.run("SET k v", 10, true).await;
+                    assert_eq!(done.expect("ran").affected, Some(1));
+                    assert_eq!(said.as_deref(), Some("SET k"));
+                    assert!(heard().contains(&"SET k v".to_string()));
+                    // One command at a time, whatever the window makes of the text.
+                    assert!(matches!(
+                        conn.run("GET a\nGET b", 10, true).await.1,
+                        Err(AppError::DbManyStatements)
+                    ));
+                })
+            },
+        )
+    }
+
+    /// ADR 0098: the ten commands that change the connection's own state never
+    /// run — consent is not asked for them — and no command reaches the driver
+    /// without `rediscmd::check` judging it first.
+    #[test]
+    fn a_redis_command_is_one_and_the_connection_state_is_ours_to_keep() {
+        redis_over(
+            |_: &[String]| b"+OK\r\n".to_vec(),
+            false,
+            |conn, asked| {
+                Box::pin(async move {
+                    for name in [
+                        "MULTI",
+                        "EXEC",
+                        "DISCARD",
+                        "WATCH",
+                        "UNWATCH",
+                        "HELLO",
+                        "RESET",
+                        "SUBSCRIBE",
+                        "PSUBSCRIBE",
+                        "SSUBSCRIBE",
+                    ] {
+                        for writable in [false, true] {
+                            let refused = conn.run(&format!("{name} k"), 10, writable).await.1;
+                            assert!(
+                                matches!(&refused, Err(AppError::DbRedisState(what)) if what == name),
+                                "{name} (writable={writable}): {refused:?}"
+                            );
+                        }
+                    }
+                    assert!(
+                        !asked.lock().expect("asked").iter().any(|l| l != "PING"
+                            && l != "CLIENT SETNAME vterm"
+                            && l != "INFO server"),
+                        "a state command reached the server"
+                    );
+                })
+            },
+        );
+        // And the judgement stands before the driver, in this file's own source.
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db/mod.rs"),
+        )
+        .expect("the module's source");
+        let body = production(&src);
+        let from = body.find("async fn run_redis").expect("run_redis");
+        let body = &body[from..];
+        let checked = body.find("rediscmd::check").expect("the check");
+        let run = body.find(".run(").expect("the driver's run");
+        assert!(
+            checked < run,
+            "a command reaches the driver before it is judged"
+        );
+    }
+
     #[test]
     fn only_a_read_outside_a_transaction_is_stopped_at_the_row_cap() {
         let pg = DbKind::Postgres;
@@ -1094,6 +1373,7 @@ mod tests {
     const FIELDS: &[&str] = &[
         "source = \"db\"",
         "code = \"db-connect-failed\"",
+        "code = \"db-stream-closed\"",
         "code = %code(&e)",
         "code = %sql_error(&e).code",
         "server_code = %refused.code",
@@ -1202,7 +1482,8 @@ mod tests {
                 found.push(format!("{file}: writes through `{other}`"));
             }
         }
-        let driver = file.ends_with("/pg.rs") || file.ends_with("/my.rs");
+        let driver =
+            file.ends_with("/pg.rs") || file.ends_with("/my.rs") || file.ends_with("/redis.rs");
         if !driver {
             // A driver's error is turned into a code or an answer where it is
             // made; outside, only the canceller's token is known of a driver.
@@ -1263,6 +1544,9 @@ mod tests {
             ("db/mod.rs", "fn f() { let words = tokio_postgres::Error::to_string(&e); }"),
             ("commands/db.rs", "fn f() -> AppError { AppError::Message(refused.message) }"),
             ("db/net.rs", "#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nfn below() { tracing::debug!(source = \"db\", \"{text}\"); }"),
+            ("db/redis.rs", "fn f() { tracing::warn!(source = \"db\", \"reply: {line}\"); }"),
+            ("db/redis.rs", "fn f() -> AppError { AppError::Message(answer) }"),
+            ("db/rediscmd.rs", "fn f() { tracing::info!(source = \"db\", key = %name, \"asked\"); }"),
         ] {
             assert!(!offences(file, planted).is_empty(), "not caught: {planted}");
         }
@@ -1318,6 +1602,8 @@ mod live_db {
             match self {
                 Driver::Pg(pg) => pg.raw_write(text).await,
                 Driver::My(my) => my.raw_write(text).await,
+                // Redis has no policy to bypass: read-only is the command list.
+                Driver::Redis(_) => Err("Redis has no server-side read-only".into()),
             }
         }
     }
@@ -1380,7 +1666,7 @@ mod live_db {
                     .unwrap_or_else(|| panic!("the stand sets {name}"))
             };
             let password = set("POSTGRES_PASSWORD");
-            for other in ["MYSQL_PASSWORD", "MARIADB_PASSWORD"] {
+            for other in ["MYSQL_PASSWORD", "MARIADB_PASSWORD", "REDIS_PASSWORD"] {
                 assert_eq!(
                     set(other),
                     password,
@@ -1451,6 +1737,12 @@ mod live_db {
                 assert!(!o.version.is_empty());
                 (Driver::My(o.my), Canceller::My(o.killer))
             }
+            DbKind::Redis => {
+                let given = (!password.is_empty()).then_some(password);
+                let o = redis::connect(&target, p, given).await.map_err(typed)?;
+                assert!(!o.version.is_empty());
+                (Driver::Redis(o.redis), Canceller::Redis)
+            }
         };
         Ok(Conn::open("live".into(), read_only, false, driver, canceller).await)
     }
@@ -1469,6 +1761,13 @@ mod live_db {
     }
     fn mariadb() -> DbProfile {
         profile(DbKind::Mysql, "mariadb", 3306)
+    }
+    fn redis() -> DbProfile {
+        DbProfile {
+            user: "default".into(),
+            database: "0".into(),
+            ..profile(DbKind::Redis, "redis", 6379)
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1517,6 +1816,7 @@ mod live_db {
                 .expect("connect");
             let sql = match p.kind {
                 DbKind::Postgres => "SELECT g FROM generate_series(1, 50000000) g",
+                DbKind::Redis => unreachable!("covered by the Redis test"),
                 DbKind::Mysql => {
                     // A billion rows that start coming at once (information_schema
                     // views are built whole before their first row).
@@ -1655,6 +1955,7 @@ mod live_db {
             );
             let sql = match p.kind {
                 DbKind::Postgres => "SELECT pg_sleep(30)",
+                DbKind::Redis => unreachable!("a Redis command cannot be stopped"),
                 DbKind::Mysql => "SELECT COUNT(*) FROM information_schema.COLUMNS a, information_schema.COLUMNS b, information_schema.COLUMNS c, information_schema.COLUMNS d",
             };
             let running = {
@@ -2040,6 +2341,7 @@ mod live_db {
                 .await
                 .expect("connect");
             let (long, next) = match p.kind {
+                DbKind::Redis => unreachable!("covered by the Redis test"),
                 DbKind::Postgres => (
                     "SELECT g FROM generate_series(1, 3000000) g",
                     "SELECT pg_sleep(0.3), 1",
@@ -2157,6 +2459,214 @@ mod live_db {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs docker compose -f e2e/docker-compose.db.yml up"]
+    async fn redis_through_a_channel_reads_writes_and_holds_read_only() {
+        let rw = open(ssh().await, &redis(), stand_password(), false)
+            .await
+            .expect("connect");
+        ok(&rw, "FLUSHDB").await;
+        // A reading command runs without a question, also read-only; a change
+        // on a read-only connection asks first, and runs once agreed to.
+        let ro = open(ssh().await, &redis(), stand_password(), true)
+            .await
+            .expect("connect");
+        assert!(
+            matches!(
+                ro.run("SET live:test v", 10, false).await.1,
+                Err(AppError::DbReadOnly)
+            ),
+            "wrote while read-only"
+        );
+        let read = ok(&ro, "GET live:test").await;
+        assert!(read.rows[0][0].is_none(), "nothing was written yet");
+        // Agreed to, the change runs once.
+        let set = ro.run("SET live:test v", 10, true).await.1.expect("ran");
+        assert_eq!(set.affected, Some(1));
+        let read = ok(&ro, "GET live:test").await;
+        assert_eq!(read.rows[0][0].as_deref(), Some("v"));
+        // The logical database of the profile is selected.
+        let mut other = redis();
+        other.database = "1".into();
+        let db1 = open(ssh().await, &other, stand_password(), false)
+            .await
+            .expect("connect");
+        ok(&db1, "SET live:db one").await;
+        assert!(ok(&rw, "GET live:db").await.rows[0][0].is_none());
+        // A wrong password asks again; a state command never runs.
+        let wrong: String = stand_password().chars().rev().collect();
+        assert!(matches!(
+            open(ssh().await, &redis(), &wrong, false).await,
+            Err(AppError::DbAuthRejected)
+        ));
+        assert!(matches!(
+            rw.run("MULTI", 10, true).await.1,
+            Err(AppError::DbRedisState(_))
+        ));
+        // An answer past the row cap is cut and named, and the connection goes on.
+        ok(&rw, "DEL live:many").await;
+        for i in 0..50 {
+            ok(&rw, &format!("RPUSH live:many item{i}")).await;
+        }
+        let cut = rw
+            .run("LRANGE live:many 0 -1", 10, false)
+            .await
+            .1
+            .expect("ran");
+        assert_eq!(cut.rows.len(), 10);
+        assert!(cut.truncated);
+        assert_eq!(
+            ok(&rw, "GET live:test").await.rows[0][0].as_deref(),
+            Some("v")
+        );
+        // And by this computer's address, as a database of this computer.
+        let here = DbProfile {
+            host: "127.0.0.1".into(),
+            port: 16379,
+            ..redis()
+        };
+        let local = open(Via::Here, &here, stand_password(), false)
+            .await
+            .expect("here");
+        assert_eq!(
+            ok(&local, "GET live:test").await.rows[0][0].as_deref(),
+            Some("v")
+        );
+    }
+
+    /// ADR 0099–0100: the typed reads of a key document and the overview
+    /// against the stand's real Redis, through the connection's own rounds.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs docker compose -f e2e/docker-compose.db.yml up"]
+    async fn redis_keys_read_and_edit_through_the_typed_commands() {
+        use crate::commands::db::{read_key, read_overview};
+        let conn = open(ssh().await, &redis(), stand_password(), false)
+            .await
+            .expect("connect");
+        ok(&conn, "FLUSHDB").await;
+        ok(&conn, "SET live:str hello").await;
+        ok(&conn, "HSET live:hash f1 v1 f2 v2").await;
+        ok(&conn, "RPUSH live:list a b c").await;
+        ok(&conn, "EXPIRE live:str 7200").await;
+        // The keyspace and its keys, as the tree reads them: one SCAN walk.
+        let names = conn
+            .redis_round(|r| {
+                Box::pin(async move {
+                    let mut cursor = 0u64;
+                    let mut names: Vec<String> = Vec::new();
+                    loop {
+                        let v = r
+                            .typed(&[
+                                "SCAN".into(),
+                                cursor.to_string(),
+                                "COUNT".into(),
+                                "1000".into(),
+                            ])
+                            .await?;
+                        cursor = match &v {
+                            redis::Value::Array(pair) if pair.len() == 2 => {
+                                if let redis::Value::Array(found) = &pair[1] {
+                                    for cell in found {
+                                        if let redis::Value::Bulk(b) = cell {
+                                            names.push(String::from_utf8_lossy(b).into_owned());
+                                        }
+                                    }
+                                }
+                                match &pair[0] {
+                                    redis::Value::Bulk(b) => {
+                                        String::from_utf8_lossy(b).parse().unwrap_or(0)
+                                    }
+                                    _ => 0,
+                                }
+                            }
+                            _ => 0,
+                        };
+                        if cursor == 0 {
+                            break;
+                        }
+                    }
+                    Ok(names)
+                })
+            })
+            .await
+            .expect("the walk");
+        for key in ["live:str", "live:hash", "live:list"] {
+            assert!(names.iter().any(|n| n == key), "{key} not scanned");
+        }
+        // A string reads whole with its length and its TTL.
+        let string = conn
+            .redis_round(|r| Box::pin(read_key(r, "live", 0, "live:str".into(), None)))
+            .await
+            .expect("the string");
+        assert_eq!(string.kind, "string");
+        assert_eq!(string.text.as_deref(), Some("hello"));
+        assert_eq!(string.total, Some(5));
+        assert!(
+            string.ttl_ms.is_some_and(|ms| ms <= 7_200_000),
+            "{:?}",
+            string.ttl_ms
+        );
+        // A hash reads its fields whole.
+        let hash = conn
+            .redis_round(|r| Box::pin(read_key(r, "live", 0, "live:hash".into(), None)))
+            .await
+            .expect("the hash");
+        assert_eq!(hash.kind, "hash");
+        assert!(hash
+            .rows
+            .contains(&vec![Some("f1".into()), Some("v1".into())]));
+        assert!(hash.whole);
+        // An edit applies as a batch of commands and the value follows.
+        let applied = conn
+            .redis_round(|r| {
+                Box::pin(async move {
+                    Ok(redis_apply(
+                        r,
+                        &[
+                            "HSET \"live:hash\" \"f1\" \"edited\"".to_string(),
+                            "HDEL \"live:hash\" \"f2\"".to_string(),
+                        ],
+                    )
+                    .await)
+                })
+            })
+            .await
+            .expect("the batch");
+        assert!(applied.failure.is_none());
+        let hash = conn
+            .redis_round(|r| Box::pin(read_key(r, "live", 0, "live:hash".into(), None)))
+            .await
+            .expect("the hash again");
+        assert!(hash
+            .rows
+            .contains(&vec![Some("f1".into()), Some("edited".into())]));
+        assert!(!hash.rows.iter().any(|r| r[0].as_deref() == Some("f2")));
+        // The expiry and the name change by one command; the old name is gone.
+        ok(&conn, "PERSIST live:str").await;
+        ok(&conn, "RENAMENX live:str live:str2").await;
+        let renamed = conn
+            .redis_round(|r| Box::pin(read_key(r, "live", 0, "live:str2".into(), None)))
+            .await
+            .expect("the renamed key");
+        assert_eq!(renamed.text.as_deref(), Some("hello"));
+        assert_eq!(renamed.ttl_ms, None, "PERSIST took the expiry");
+        let gone = conn
+            .redis_round(|r| Box::pin(read_key(r, "live", 0, "live:str".into(), None)))
+            .await
+            .expect("an answer, not a refusal");
+        assert_eq!(gone.kind, "none");
+        // The overview reads what the server holds.
+        let over = conn
+            .redis_round(|r| Box::pin(read_overview(r, "live")))
+            .await
+            .expect("the overview");
+        assert!(over.error.is_none());
+        assert!(over.keys.is_some_and(|n| n >= 3), "{:?}", over.keys);
+        assert!(over.conns.is_some_and(|n| n >= 1));
+        assert!(over.memory.is_some_and(|m| m > 0));
+        ok(&conn, "DEL live:hash live:list live:str2").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs docker compose -f e2e/docker-compose.db.yml up"]
     async fn the_stands_sshd_forwards_to_its_databases_alone() {
         let Via::Ssh(tunnel) = ssh().await else {
             panic!("not a tunnel")
@@ -2189,12 +2699,11 @@ pub(crate) mod fake {
     use crate::error::AppResult;
     use crate::model::{DbKind, DbProfile};
     use futures_util::future::BoxFuture;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// What must be read nowhere but on the screen.
     pub const WORDS: &str = "LEAKMARK Key (email)=(bob@example.com)";
-
     struct Refuser {
         kind: DbKind,
         code: &'static str,
@@ -2227,6 +2736,10 @@ pub(crate) mod fake {
                         p.push(0);
                         p.extend(body);
                         p
+                    }
+                    DbKind::Redis => {
+                        // An error reply, sent unprompted: the handshake reads it.
+                        format!("-{code} {WORDS}\r\n").into_bytes()
                     }
                 };
                 if far.write_all(&packet).await.is_ok() {
@@ -2266,11 +2779,130 @@ pub(crate) mod fake {
         (target, profile)
     }
 
+    /// One runtime for all of a test binary's `block_on`s: a fake server is a
+    /// task the runtime spawned, and a fresh one per call would drop it — the
+    /// connection would see the far end gone between two calls.
+    /// A fresh runtime per call, on the calling thread: a test's events stay
+    /// its own (`diag::capture` reads this thread's). What a call spawns dies
+    /// with it — so connect and the reads of one test share a single call.
     pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("a runtime")
             .block_on(f)
+    }
+
+    /// What answers a command of the scripted RESP2 server.
+    pub type Reply = Arc<dyn Fn(&[String]) -> Vec<u8> + Send + Sync>;
+
+    /// A scripted RESP2 server (ADR 0098): every command it receives is
+    /// answered by `reply` and remembered in `asked` — one line, words joined
+    /// by spaces — so a test can say what reached the server and what did not.
+    pub fn redis(reply: Reply) -> (Target, DbProfile, Arc<Mutex<Vec<String>>>) {
+        struct Resp {
+            reply: Reply,
+            asked: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Resp {
+            fn io(&self) -> Io {
+                let (near, mut far) = tokio::io::duplex(64 * 1024);
+                let (reply, asked) = (self.reply.clone(), self.asked.clone());
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    'commands: loop {
+                        // One command: `*N` and N `$len` words.
+                        let argv = loop {
+                            if let Some(spent) = parse_command(&mut buf) {
+                                break spent;
+                            }
+                            match far.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break 'commands,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        };
+                        asked.lock().expect("asked").push(argv.join(" "));
+                        if far.write_all(&reply(&argv)).await.is_err() {
+                            break 'commands;
+                        }
+                    }
+                });
+                Box::new(near)
+            }
+        }
+
+        /// One whole command off the front of `buf`, `None` — not whole yet.
+        fn parse_command(buf: &mut Vec<u8>) -> Option<Vec<String>> {
+            let line = |buf: &[u8]| -> Option<(String, usize)> {
+                let end = buf.windows(2).position(|w| w == b"\r\n")?;
+                Some((String::from_utf8_lossy(&buf[..end]).into_owned(), end + 2))
+            };
+            let (head, mut at) = line(buf)?;
+            let words = head.strip_prefix('*')?.parse::<usize>().ok()?;
+            let mut argv = Vec::with_capacity(words);
+            for _ in 0..words {
+                let (w, len_end) = line(&buf[at..])?;
+                let n = w.strip_prefix('$')?.parse::<usize>().ok()?;
+                let from = at + len_end;
+                if buf.len() < from + n + 2 {
+                    return None;
+                }
+                argv.push(String::from_utf8_lossy(&buf[from..from + n]).into_owned());
+                at = from + n + 2;
+            }
+            buf.drain(..at);
+            Some(argv)
+        }
+
+        impl Tunnel for Resp {
+            fn tcp<'a>(&'a self, _host: &'a str, _port: u16) -> BoxFuture<'a, AppResult<Io>> {
+                Box::pin(async move { Ok(self.io()) })
+            }
+            fn unix<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, AppResult<Io>> {
+                Box::pin(async move { Ok(self.io()) })
+            }
+        }
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let target = Target {
+            via: Via::Ssh(Arc::new(Resp {
+                reply,
+                asked: asked.clone(),
+            })),
+            addr: Addr::Tcp {
+                host: "redis".into(),
+                port: 6379,
+            },
+        };
+        let profile = DbProfile {
+            id: "fake".into(),
+            name: String::new(),
+            kind: DbKind::Redis,
+            host: "redis".into(),
+            port: 6379,
+            database: "0".into(),
+            user: "default".into(),
+            has_saved_password: false,
+            read_only: false,
+            container: None,
+        };
+        (target, profile, asked)
+    }
+
+    /// The handshake a Redis server answers, then `reply` for the rest.
+    pub fn redis_reply(reply: impl Fn(&[String]) -> Vec<u8> + Send + Sync + 'static) -> Reply {
+        Arc::new(
+            move |argv: &[String]| match argv.first().map(|s| s.as_str()) {
+                Some("PING") => b"+PONG\r\n".to_vec(),
+                Some("CLIENT") => b"+OK\r\n".to_vec(),
+                Some("INFO") => {
+                    let body = "# Server\r\nredis_version:7.4.0\r\n";
+                    format!("${}\r\n{}\r\n", body.len(), body).into_bytes()
+                }
+                _ => reply(argv),
+            },
+        )
     }
 }

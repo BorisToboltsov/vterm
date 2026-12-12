@@ -19,6 +19,7 @@ export type DbFailure =
   | { kind: "notLocal" }
   | { kind: "badProfile" }
   | { kind: "noSession" }
+  | { kind: "redisState"; command: string }
   | { kind: "other"; detail: string };
 
 const text = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -40,11 +41,12 @@ export function dbFailure(err: unknown): DbFailure {
   if (s.includes("db-not-local")) return { kind: "notLocal" };
   if (s.includes("db-bad-profile")) return { kind: "badProfile" };
   if (s.includes("no active session")) return { kind: "noSession" };
+  if (s.includes("db-redis-state")) return { kind: "redisState", command: after("db-redis-state").split(" ").shift() ?? "" };
   return { kind: "other", detail: s };
 }
 
-/** A refusal in the reader's words. */
-export function failureText(f: DbFailure): string {
+/** A refusal in the reader's words; a Redis connection says some of them its way. */
+export function failureText(f: DbFailure, kind?: import("../types").DbKind): string {
   switch (f.kind) {
     case "auth":
       return t("db.err.auth");
@@ -63,15 +65,17 @@ export function failureText(f: DbFailure): string {
     case "txOpen":
       return t("db.err.txOpen");
     case "many":
-      return t("db.err.many");
+      return kind === "redis" ? t("db.err.redisMany") : t("db.err.many");
     case "notEdit":
-      return t("db.err.notEdit");
+      return kind === "redis" ? t("db.err.redisNotEdit") : t("db.err.notEdit");
     case "notLocal":
       return t("db.err.notLocal");
     case "badProfile":
       return t("db.err.badProfile");
     case "noSession":
       return t("db.err.noSession");
+    case "redisState":
+      return t("db.err.redisState", { command: f.command });
     case "other":
       return f.detail;
   }

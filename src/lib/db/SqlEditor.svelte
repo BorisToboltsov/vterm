@@ -11,13 +11,14 @@
   import { Decoration, EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection, placeholder as placeholderText } from "@codemirror/view";
   import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
   import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
-  import { bracketMatching, syntaxHighlighting, defaultHighlightStyle } from "@codemirror/language";
+  import { bracketMatching, syntaxHighlighting, defaultHighlightStyle, StreamLanguage } from "@codemirror/language";
   import { highlightSelectionMatches, searchKeymap } from "@codemirror/search";
   import { swallow } from "../api/diag";
   import { readClipboard, writeClipboard } from "../app/clipboard";
   import { editorTheme } from "../editor/cmtheme";
   import { cspNonceExtension } from "../editor/cspnonce";
   import { activeTerminalTheme, settings } from "../settings/settings.svelte";
+  import { REDIS_READS } from "./rediscmds";
   import type { DbKind } from "../types";
 
   let {
@@ -86,6 +87,7 @@
   }
 
   async function language() {
+    if (kind === "redis") return redisLanguage();
     const m = await import("@codemirror/lang-sql");
     return m.sql({
       dialect: kind === "postgres" ? m.PostgreSQL : m.MySQL,
@@ -93,6 +95,30 @@
       defaultSchema: defaultSchema ?? undefined,
       defaultTable: defaultTable ?? undefined,
       upperCaseKeywords: true,
+    });
+  }
+
+  /**
+   * Redis commands, lit by a stream parser of our own (ADR 0098): a command's
+   * word, a number, a quoted value, a comment — no new dependency, no SQL
+   * grammar to bend. The words the list knows read one colour, the rest another:
+   * the question a command will ask shows before it is run.
+   */
+  function redisLanguage() {
+    const words = new Set(REDIS_READS.flatMap((name) => name.split(" ")));
+    return StreamLanguage.define({
+      token(stream) {
+        if (stream.eatSpace()) return null;
+        if (stream.match(/#[^\n]*/, true)) return "comment";
+        if (stream.match(/"(?:[^"\\]|\\.)*"?/, true)) return "string";
+        if (stream.match(/'(?:[^'\\]|\\.)*'?/, true)) return "string";
+        if (stream.match(/\d[\d.]*/, true)) return "number";
+        let word = "";
+        while (stream.peek() !== null && /[A-Za-z0-9_]/.test(stream.peek() ?? "")) word += stream.next() ?? "";
+        if (word) return words.has(word.toUpperCase()) ? "keyword" : "operator";
+        stream.next();
+        return null;
+      },
     });
   }
 

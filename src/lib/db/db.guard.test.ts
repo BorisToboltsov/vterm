@@ -12,7 +12,8 @@
 // 5. A table document only reads (ADR 0081): the statements it builds from
 //    what the user typed go to the database only after `readRefusal` let them,
 //    and a page's rows are sorted by the server — the window never reorders
-//    them: one page sorted would show an order the table does not have.
+//    them: one page sorted would show an order the table does not have. A key
+//    document (ADR 0099) writes by one door: `redisKeyCommand` and nothing else.
 //
 // Sources are read without comments: a rule written only in a comment is not a rule.
 
@@ -70,6 +71,7 @@ const TOLD = [
   `diag.warn("db", "the database password was not kept in the keychain: the next connection asks again")`,
   `diag.info("db", "database profiles saved", { count: list.length, local: place === null })`,
   `diag.info("db", "table edits applied", { count: statements.length })`,
+  `diag.info("db", "key edits applied", { count: statements.length })`,
   `diag.info("db", "table columns changed between reads", { rows: offset })`,
   `notifyError(t("db.act.stopFailed", { id: s.session.id, error: got.missing ? t("db.act.noSuch") : (got.error ?? "") }), { source: "db", sessionId })`,
   `notifySuccess(s.terminate ? t("db.act.terminated", { id: s.session.id }) : t("db.act.cancelled", { id: s.session.id }), { source: "db", sessionId })`,
@@ -129,6 +131,7 @@ export function tableReadViolations(store: string, views: Record<string, string>
     const v = code(raw);
     if (/\.rows\s*(?:\.slice\(\))?\s*\.(?:sort|toSorted)\(/.test(v)) out.push(`${name} sorts the rows in the window`);
     if (/\brunSql\(/.test(v)) out.push(`${name} runs a statement of its own`);
+    if (/\b(?:dbQuery|dbApply)\(/.test(v)) out.push(`${name} sends a command of its own`);
   }
   return out;
 }
@@ -143,7 +146,7 @@ const files = (): Record<string, string> => ({
 });
 
 const COMMANDS = "src-tauri/src/commands/db.rs";
-const TABLE_VIEWS = ["DbTableView.svelte", "DbResultGrid.svelte", "DbValuePanel.svelte", "DbTableStructure.svelte"];
+const TABLE_VIEWS = ["DbTableView.svelte", "DbResultGrid.svelte", "DbValuePanel.svelte", "DbTableStructure.svelte", "DbKeyView.svelte"];
 const tableViews = (): Record<string, string> => Object.fromEntries(TABLE_VIEWS.map((f) => [f, read(`src/lib/db/${f}`)]));
 const PAGE = "src/routes/+page.svelte";
 const FLOW = "src/lib/page/editorflow.svelte.ts";
@@ -198,6 +201,7 @@ describe("databases guard — catches what it exists for", () => {
     expect(tableReadViolations(late, {})).toEqual(["countTable sends a statement before it is judged a read"]);
     expect(tableReadViolations(store, { "v.svelte": "const shown = out.rows.slice().sort((a, b) => a[0] < b[0] ? -1 : 1);" })).toEqual(["v.svelte sorts the rows in the window"]);
     expect(tableReadViolations(store, { "v.svelte": "void runSql(doc.id, sql);" })).toEqual(["v.svelte runs a statement of its own"]);
+    expect(tableReadViolations(store, { "DbKeyView.svelte": "const out = await dbQuery(conn.id, cmd, 1, false);" })).toEqual(["DbKeyView.svelte sends a command of its own"]);
   });
 
   it("work closed without its question", () => {

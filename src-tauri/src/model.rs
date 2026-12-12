@@ -247,12 +247,13 @@ pub fn valid_forwards(rules: &[ForwardRule]) -> AppResult<()> {
     Ok(())
 }
 
-/// Which database server a profile speaks to (ADR 0080).
+/// Which database server a profile speaks to (ADR 0080; Redis — ADR 0098).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DbKind {
     Postgres,
     Mysql,
+    Redis,
 }
 
 /// A database a server — or this computer — reaches (ADR 0080). `host` is as

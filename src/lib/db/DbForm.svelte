@@ -104,6 +104,7 @@
       options={[
         { value: "postgres", label: "PostgreSQL" },
         { value: "mysql", label: "MySQL · MariaDB" },
+        { value: "redis", label: "Redis" },
       ]}
       label={t("db.form.kind")}
     />
@@ -120,7 +121,7 @@
     <p class="text-meta text-muted">{place === null ? t("db.form.hostHintHere") : t("db.form.hostHint")}</p>
     <div class="flex gap-2">
       <label class="block flex-1">
-        <span class="text-muted">{t("db.form.database")}</span>
+        <span class="text-muted">{kind === "redis" ? t("db.form.databaseRedis") : t("db.form.database")}</span>
         <input class={input} bind:value={p.database} data-testid="db-form-database" />
       </label>
       <label class="block flex-1">
@@ -128,6 +129,7 @@
         <input class={input} bind:value={p.user} data-testid="db-form-user" />
       </label>
     </div>
+    {#if kind === "redis"}<p class="text-meta text-muted">{t("db.form.redisHint")}</p>{/if}
     <label class="block">
       <span class="text-muted">{t("db.form.name")}</span>
       <input class={input} bind:value={p.name} placeholder={p.database || p.host} />
@@ -136,7 +138,7 @@
       <input type="checkbox" checked={prod || p.readOnly} disabled={prod} onchange={(e) => (p = { ...p, readOnly: (e.currentTarget as HTMLInputElement).checked })} />
       <span class="text-text">{t("db.form.readOnly")}</span>
     </label>
-    <p class="text-meta {prod ? 'text-warn' : 'text-muted'}">{prod ? t("db.form.readOnlyProd") : t("db.form.readOnlyHint")}</p>
+    <p class="text-meta {prod ? 'text-warn' : 'text-muted'}">{kind === "redis" ? (prod ? t("db.form.readOnlyProd") : t("db.form.readOnlyRedis")) : prod ? t("db.form.readOnlyProd") : t("db.form.readOnlyHint")}</p>
     {#if p.container}<p class="text-meta text-muted">{t("db.form.container", { name: p.container })}</p>{/if}
     <p class="text-meta text-muted">{t("db.form.passwordLater")}</p>
     {#if initial?.editing && p.hasSavedPassword}

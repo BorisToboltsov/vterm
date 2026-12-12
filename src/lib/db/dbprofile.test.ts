@@ -41,14 +41,19 @@ describe("profiles", () => {
   it("come from a database container: its published port, else its address; never its password", () => {
     expect(kindOfImage("docker.io/library/postgres:16-alpine")).toBe("postgres");
     expect(kindOfImage("bitnami/mariadb@sha256:abc")).toBe("mysql");
-    expect(kindOfImage("redis:7")).toBeNull();
+    expect(kindOfImage("redis:7")).toBe("redis");
+    expect(kindOfImage("valkey/valkey:8")).toBe("redis");
+    // What stands beside a database is not one.
+    expect(kindOfImage("oliver006/redis-exporter")).toBeNull();
+    expect(kindOfImage("redislabs/redisinsight")).toBeNull();
     const pg = profileFromContainer({ name: "db-1", image: "postgres:16", ip: "172.18.0.4", published: {}, env: { POSTGRES_USER: "app", POSTGRES_DB: "billing" } }, "x");
     expect(pg).toMatchObject({ kind: "postgres", host: "172.18.0.4", port: 5432, user: "app", database: "billing", container: "db-1" });
     const my = profileFromContainer({ name: "m", image: "mysql:8.4", ip: null, published: { 3306: 13306 }, env: {} }, "y");
     expect(my).toMatchObject({ host: "127.0.0.1", port: 13306, user: "root" });
+    const rd = profileFromContainer({ name: "cache", image: "redis:7.4", ip: null, published: { 6379: 16379 }, env: { REDIS_PASSWORD: "nope" } }, "r");
+    expect(rd).toMatchObject({ kind: "redis", host: "127.0.0.1", port: 16379, user: "default", database: "0", container: "cache" });
     // Stopped, or on the host's network: the form opens on the loopback rather than the menu doing nothing.
     expect(profileFromContainer({ name: "n", image: "mysql", ip: null, published: {}, env: {} }, "z")?.host).toBe("127.0.0.1");
-    expect(profileFromContainer({ name: "r", image: "redis:7", ip: null, published: {}, env: {} }, "z")).toBeNull();
   });
 
   it("open the user's own client, which asks the password itself", () => {
@@ -57,7 +62,10 @@ describe("profiles", () => {
     expect(consoleArgv({ ...p, host: "/run/pg" })).toEqual(["psql", "-h", "/run/pg", "-U", "app", "-d", "billing"]);
     expect(consoleArgv({ ...newProfile("mysql", "b"), database: "shop" })).toEqual(["mysql", "-h", "127.0.0.1", "-P", "3306", "-u", "root", "-p", "shop"]);
     expect(consoleArgv({ ...p, container: "db-1" })).toEqual(["docker", "exec", "-it", "db-1", "psql", "-U", "app", "-d", "billing"]);
-    for (const argv of [consoleArgv(p), consoleArgv({ ...p, container: "c" })]) expect(argv.join(" ")).not.toMatch(/password|PGPASSWORD/i);
+    expect(consoleArgv(newProfile("redis", "c"))).toEqual(["redis-cli", "-h", "127.0.0.1", "-p", "6379"]);
+    expect(consoleArgv({ ...newProfile("redis", "d"), database: "2" })).toEqual(["redis-cli", "-h", "127.0.0.1", "-p", "6379", "-n", "2"]);
+    expect(consoleArgv({ ...newProfile("redis", "e"), host: "/run/redis/redis.sock" })).toEqual(["redis-cli", "-s", "/run/redis/redis.sock"]);
+    for (const argv of [consoleArgv(p), consoleArgv(newProfile("redis", "f")), consoleArgv({ ...p, container: "c" })]) expect(argv.join(" ")).not.toMatch(/password|PGPASSWORD|-a\s/i);
   });
 });
 

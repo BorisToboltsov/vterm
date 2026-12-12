@@ -135,7 +135,15 @@ export interface EditorDoc {
    * null — this computer. Not reopened at launch: its connection is the
    * backend's and ends with the session.
    */
-  db?: { place: string | null; dbId: string; kind: DbKind; view: "console" | "activity" | "table"; table?: { schema: string; name: string } };
+  db?: {
+    place: string | null;
+    dbId: string;
+    kind: DbKind;
+    view: "console" | "activity" | "table" | "key";
+    table?: { schema: string; name: string };
+    /** A key document (ADR 0099): the key and its logical database. */
+    key?: { db: number; name: string };
+  };
 }
 
 /** What a project view is opened for, beyond its overview. */
@@ -599,7 +607,8 @@ export function addDbView(
       e.db.view === db.view &&
       e.db.dbId === db.dbId &&
       e.db.place === db.place &&
-      (db.view !== "table" || (e.db.table?.schema === db.table?.schema && e.db.table?.name === db.table?.name));
+      (db.view !== "table" || (e.db.table?.schema === db.table?.schema && e.db.table?.name === db.table?.name)) &&
+      (db.view !== "key" || (e.db.key?.db === db.key?.db && e.db.key?.name === db.key?.name));
     const known = ws.editors.find(same);
     if (known) {
       patch(sessionId, { layout: showView(ws.layout, known.id) });
@@ -627,7 +636,7 @@ export function addDbView(
     sudo: false,
     sudoRoute: null,
     gotoLine: null,
-    db: { ...db, ...(db.table ? { table: { ...db.table } } : {}) },
+    db: { ...db, ...(db.table ? { table: { ...db.table } } : {}), ...(db.key ? { key: { ...db.key } } : {}) },
   };
   patch(sessionId, { editors: [...ws.editors, doc], layout: openView(ws.layout, id) });
   return id;
@@ -636,6 +645,14 @@ export function addDbView(
 /** Mark an editor as elevated: read and saved as root, with the session's sudo. */
 export function setEditorSudo(sessionId: string, id: string): void {
   updateDoc(sessionId, id, { sudo: true, saveIssue: "none" });
+}
+
+/** A key document's key was renamed (ADR 0099): the strip's title and the
+ *  document's own idea of its key follow the new name. */
+export function renameDbKeyDoc(sessionId: string, id: string, title: string, key: { db: number; name: string }): void {
+  const doc = ensure(sessionId).editors.find((e) => e.id === id);
+  if (!doc?.db?.key) return;
+  updateDoc(sessionId, id, { name: title, db: { ...doc.db, key: { ...key } } });
 }
 
 /** What is known of sudo for an editor's file (ADR 0073). */

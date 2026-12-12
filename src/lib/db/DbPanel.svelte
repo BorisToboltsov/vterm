@@ -20,12 +20,21 @@
     countRows,
     dbAsk,
     exactCount,
+    forgetKeys,
+    forgetKeyInfos,
+    keyInfoOf,
+    redisKeysOf,
+    keyspaceOf,
     loadLocalDbs,
     localDbs,
     openBrowse,
     openDocOf,
     profilesOf,
+    redisKeyCommand,
+    redisKeyInfos,
+    REDIS_KEY_CAP,
     saveDbProfiles,
+    scanRedisKeys,
     loadCatalog,
     tookDbAsk,
   } from "../stores/db.svelte";
@@ -40,6 +49,8 @@
   import Icon from "../ui/Icon.svelte";
   import Modal from "../ui/Modal.svelte";
   import { firstRowsSql, schemasOf, type CatTable, type Catalog } from "./dbcatalog";
+  import { KEY_STEP, keyLabel, redisTree, shownKeys, ttlText, type RedisTree, type TtlUnits } from "./rediskeys";
+  import { keyRead, quoteRedis } from "./redisedit";
   import { failureText } from "./dberror";
   import DbForm from "./DbForm.svelte";
   import DbStatus from "./DbStatus.svelte";
@@ -53,6 +64,7 @@
     servers,
     onOpen,
     onTable,
+    onKey,
     onConsoleSql,
     onTerminal,
   }: {
@@ -67,6 +79,8 @@
     onOpen: (sessionId: string, db: DbProfile, view: "console" | "activity") => void;
     /** Open a table of a database, on one of its views. */
     onTable: (sessionId: string, db: DbProfile, table: TableRef, tab: "data" | "structure") => void;
+    /** Open a Redis key of a database, of its logical database. */
+    onKey: (sessionId: string, db: DbProfile, key: string, logical: number) => void;
     /** Put a statement into the database's console. */
     onConsoleSql: (sessionId: string, db: DbProfile, sql: string) => void;
     /** The user's own client for it, typed into the tab's terminal. */
@@ -84,6 +98,14 @@
   let disconnecting = $state<{ sessionId: string; db: DbProfile } | null>(null);
   let password = $state<{ browse: string; db: DbProfile } | null>(null);
   let counting = $state<Record<string, boolean>>({});
+  // A key asked about from its row in the tree (ADR 0099): the command runs on
+  // the tab's browse connection.
+  let keyAct = $state<{ browse: string; logical: number; name: string; act: "ttl" | "rename" | "delete" } | null>(null);
+  let keyTtlAmount = $state("1");
+  let keyTtlUnit = $state<"sec" | "min" | "hour" | "day">("hour");
+  let keyTtlNone = $state(false);
+  let keyNewName = $state("");
+  let lifting = $state<{ browse: string; command: string } | null>(null);
 
   $effect(() => {
     if (place === null) void loadLocalDbs();
@@ -125,6 +147,43 @@
     });
   });
 
+  const ttlUnits = $derived<TtlUnits>({ sec: t("db.redis.ttl.sec"), min: t("db.redis.ttl.min"), hour: t("db.redis.ttl.hour"), day: t("db.redis.ttl.day") });
+
+  // An open logical database of an open Redis profile reads its keys by itself
+  // (ADR 0099): once — a walk that reached its end stays ended, one cut by a
+  // failure goes on only from its row or «Read the keys again».
+  $effect(() => {
+    if (!ready) return;
+    for (const db of dbs) {
+      if (db.kind !== "redis" || !open[key(db.id)]) continue;
+      const id = browseId(sessionId, db.id);
+      for (const rdb of keyspaceOf(id).dbs) {
+        if (!open[`${key(db.id)}#db${rdb.db}`]) continue;
+        untrack(() => void scanRedisKeys(id, rdb.db, false));
+      }
+    }
+  });
+
+  // The types and TTLs of the keys the tree shows: read lazily, in batches, cached by name.
+  $effect(() => {
+    if (!ready) return;
+    for (const db of dbs) {
+      if (db.kind !== "redis" || !open[key(db.id)]) continue;
+      const id = browseId(sessionId, db.id);
+      for (const rdb of keyspaceOf(id).dbs) {
+        const bk = `${key(db.id)}#db${rdb.db}`;
+        if (!open[bk]) continue;
+        const q = filter.trim().toLowerCase();
+        const idx = redisKeysOf(id, rdb.db);
+        if (idx.names.length === 0) continue;
+        const names = (q ? idx.names.filter((n) => n.toLowerCase().includes(q)) : idx.names).slice(0, KEY_STEP * 4);
+        const tree = redisTree(names);
+        const shown = shownKeys(tree, () => KEY_STEP, (prefix) => open[`${bk}:${prefix}`]);
+        if (shown.length > 0) untrack(() => void redisKeyInfos(id, rdb.db, shown));
+      }
+    }
+  });
+
   const key = (id: string) => `${place ?? "local"}/${id}`;
   const matches = (db: DbProfile) => {
     const q = filter.trim().toLowerCase();
@@ -151,7 +210,10 @@
       y: e.clientY,
       items: [
         { icon: "code", label: t("db.panel.console"), onSelect: () => onOpen(sid, db, "console") },
-        { icon: "activity", label: t("db.panel.activity"), onSelect: () => onOpen(sid, db, "activity") },
+        // A Redis server's overview (ADR 0100) is the activity view of its own.
+        ...(db.kind === "redis"
+          ? [{ icon: "activity" as const, label: t("db.panel.overview"), onSelect: () => onOpen(sid, db, "activity") }]
+          : [{ icon: "activity" as const, label: t("db.panel.activity"), onSelect: () => onOpen(sid, db, "activity") }]),
         { icon: "terminal", label: t("db.openClient"), onSelect: () => onTerminal(sid, db) },
         ...(browsing
           ? [{ icon: "plug" as const, label: t("db.panel.disconnect"), onSelect: () => disconnectBrowse(sid, db) }]
@@ -195,6 +257,81 @@
     };
   }
 
+  /** A logical database's row menu: the one thing it offers is to walk its keys again. */
+  function redisDbMenu(e: MouseEvent, id: string, logical: number) {
+    e.preventDefault();
+    menu = {
+      x: e.clientX,
+      y: e.clientY,
+      items: [{ icon: "refresh", label: t("db.redis.rescan"), hint: t("db.redis.rescanHint"), onSelect: () => void scanRedisKeys(id, logical, true) }],
+    };
+  }
+
+  /** A key's row menu (ADR 0099): its document, its expiry, its name, its deletion. */
+  function redisKeyMenu(e: MouseEvent, db: DbProfile, id: string, logical: number, name: string) {
+    e.preventDefault();
+    const sid = sessionId;
+    menu = {
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        { icon: "key", label: t("db.redis.openKey"), hint: t("db.redis.openKeyTip"), onSelect: () => onKey(sid, db, name, logical) },
+        { icon: "clock", label: t("db.key.expiry"), onSelect: () => openKeyAct(id, logical, name, "ttl") },
+        { icon: "pencil", label: t("db.key.rename"), onSelect: () => openKeyAct(id, logical, name, "rename") },
+        { icon: "trash", label: t("db.key.delete"), danger: true, onSelect: () => openKeyAct(id, logical, name, "delete") },
+        { kind: "separator" },
+        { icon: "copy", label: t("db.redis.copyName"), onSelect: () => void writeClipboard(name) },
+        { icon: "code", label: t("db.redis.toConsole"), onSelect: () => onConsoleSql(sid, db, keyRead(keyInfoOf(id, logical, name)?.kind ?? "string", name)) },
+      ],
+    };
+  }
+
+  function openKeyAct(browse: string, logical: number, name: string, act: "ttl" | "rename" | "delete") {
+    keyTtlAmount = "1";
+    keyTtlUnit = "hour";
+    keyTtlNone = keyInfoOf(browse, logical, name)?.ttlMs === null;
+    keyNewName = "";
+    keyAct = { browse, logical, name, act };
+  }
+
+  /** One command over a key from the tree: on the tab's browse connection, a
+   *  read-only refusal comes back as the question to lift it. */
+  async function runKeyCommand(browse: string, command: string, writable = false): Promise<boolean> {
+    const answer = await redisKeyCommand(browse, command, writable);
+    if (answer === "readOnly" && !writable) {
+      lifting = { browse, command };
+      return false;
+    }
+    return answer !== null;
+  }
+
+  async function applyKeyAct() {
+    const a = keyAct;
+    if (!a) return;
+    const quoted = quoteRedis(a.name);
+    if (a.act === "delete") {
+      keyAct = null;
+      if (await runKeyCommand(a.browse, `DEL ${quoted}`)) forgetKeys(a.browse, a.logical, [a.name]);
+      return;
+    }
+    if (a.act === "rename") {
+      const to = keyNewName.trim();
+      if (!to || to === a.name) return;
+      keyAct = null;
+      if (await runKeyCommand(a.browse, `RENAMENX ${quoted} ${quoteRedis(to)}`)) forgetKeys(a.browse, a.logical, [], [{ from: a.name, to }]);
+      return;
+    }
+    const n = Number(keyTtlAmount.trim());
+    if (keyTtlNone) {
+      keyAct = null;
+      if (await runKeyCommand(a.browse, `PERSIST ${quoted}`)) forgetKeyInfos(a.browse, a.logical, [a.name]);
+    } else if (Number.isFinite(n) && n > 0) {
+      keyAct = null;
+      const seconds = Math.round(n * { sec: 1, min: 60, hour: 3600, day: 86400 }[keyTtlUnit]);
+      if (await runKeyCommand(a.browse, `EXPIRE ${quoted} ${seconds}`)) forgetKeyInfos(a.browse, a.logical, [a.name]);
+    }
+  }
+
   async function remove() {
     const d = deleting;
     deleting = null;
@@ -210,6 +347,8 @@
   }
 
   const tableIcon = (tb: CatTable) => (tb.kind === "view" || tb.kind === "matview" ? "eye" : "table");
+  const keyIcon = (kind: string | undefined) =>
+    kind === "hash" ? "hash" : kind === "list" ? "listCheck" : kind === "set" ? "circle" : kind === "zset" ? "tag" : kind === "stream" ? "broadcast" : kind === "string" ? "code" : "key";
 </script>
 
 {#snippet columns(c: Catalog, tb: CatTable)}
@@ -333,6 +472,141 @@
   {/if}
 {/snippet}
 
+{#snippet keytree(db: DbProfile, id: string, logical: number, tree: RedisTree, prefix: string, depth: number)}
+  {@const bk = `${key(db.id)}#db${logical}`}
+  {@const fk = `${bk}:${prefix}`}
+  {@const most = drawn[fk] ?? KEY_STEP}
+  {#each tree.folders as f (f.prefix)}
+    <button
+      type="button"
+      class="group flex w-full items-center gap-1 py-0.5 pr-2 text-left text-xs hover:bg-edge/40"
+      style="padding-left: {(2.5 + depth * 0.75).toFixed(2)}rem"
+      onclick={() => (open[fk] = !open[fk])}
+      data-testid="db-redis-folder"
+    >
+      <Icon name={open[fk] ? "chevronDown" : "chevronRight"} size={11} class="shrink-0 text-muted" />
+      <Icon name="folder" size={12} class="shrink-0 text-muted" />
+      <span class="min-w-0 flex-1 truncate text-text">{keyLabel(f.prefix, prefix)}</span>
+      <span class="shrink-0 text-caption text-muted">{f.total.toLocaleString()}</span>
+    </button>
+    {#if open[fk]}{@render keytree(db, id, logical, f.tree, f.prefix, depth + 1)}{/if}
+  {/each}
+  {#each tree.keys.slice(0, most) as k (k.name)}
+    {@render keyrow(db, id, logical, k.name, prefix, depth)}
+  {/each}
+  {#if tree.keys.length > most}
+    <button type="button" class="py-0.5 pr-2 text-meta text-accent hover:underline" style="padding-left: {(3.25 + depth * 0.75).toFixed(2)}rem" onclick={() => (drawn[fk] = most + KEY_STEP)}>
+      {t("db.panel.showMore", { n: tree.keys.length - most })}
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet keyrow(db: DbProfile, id: string, logical: number, name: string, prefix: string, depth: number)}
+  {@const info = keyInfoOf(id, logical, name)}
+  <div
+    class="group flex w-full items-center gap-1 py-0.5 pr-2 text-left text-xs hover:bg-edge/40"
+    style="padding-left: {(3.25 + depth * 0.75).toFixed(2)}rem"
+    ondblclick={() => onKey(sessionId, db, name, logical)}
+    oncontextmenu={(e) => redisKeyMenu(e, db, id, logical, name)}
+    role="treeitem"
+    aria-selected="false"
+    tabindex="-1"
+    use:tooltip={name}
+    data-testid="db-redis-key"
+  >
+    <Icon name={keyIcon(info?.kind)} size={12} class="shrink-0 text-muted" />
+    <span class="min-w-0 flex-1 truncate text-text">{keyLabel(name, prefix)}</span>
+    {#if info && info.kind !== "none"}<span class="shrink-0 text-caption text-muted">{info.kind}</span>{/if}
+    {#if info}<span class="shrink-0 text-caption text-muted" use:tooltip={info.ttlMs === null ? t("db.key.noExpiry") : t("db.key.expires", { ttl: ttlText(info.ttlMs, ttlUnits) })}>{ttlText(info.ttlMs, ttlUnits)}</span>{/if}
+    <button
+      type="button"
+      class="invisible rounded p-0.5 text-muted hover:text-accent group-hover:visible"
+      aria-label={t("db.panel.more")}
+      onclick={(e) => redisKeyMenu(e, db, id, logical, name)}
+      ondblclick={(e) => e.stopPropagation()}
+    >
+      <Icon name="dots" size={12} />
+    </button>
+  </div>
+{/snippet}
+
+{#snippet rediskeys(db: DbProfile)}
+  {@const sid = sessionId}
+  {@const browse = ready ? browseDoc(sid, db.id) : null}
+  {#if !ready}
+    <div class="flex items-center gap-2 py-1 pl-8 pr-2 text-meta text-muted" data-testid="db-tab-connecting">
+      <Icon name="loader" size={12} class="animate-spin" />
+      <span class="min-w-0 flex-1">{t("db.panel.connecting")}</span>
+    </div>
+  {:else if browse?.status === "password"}
+    <div class="flex items-center gap-2 py-1 pl-8 pr-2 text-meta text-muted" data-testid="db-needs-password">
+      <Icon name="lock" size={12} class="shrink-0 text-warn" />
+      <span class="min-w-0 flex-1">{t("db.panel.needsPassword")}</span>
+      <button type="button" class="shrink-0 text-accent hover:underline" onclick={() => (password = { browse: browseId(sid, db.id), db })}>{t("db.panel.enterPassword")}</button>
+    </div>
+  {:else if browse && (browse.status === "failed" || browse.status === "closed")}
+    <div class="flex items-center gap-2 py-1 pl-8 pr-2 text-meta" data-testid="db-browse-failed">
+      <span class="min-w-0 flex-1 {browse.status === 'closed' ? 'text-warn' : 'text-bad'}">{browse.failure ? failureText(browse.failure) : t("db.err.closed")}</span>
+      <button type="button" class="shrink-0 text-accent hover:underline" onclick={() => void connectDb(browseId(sid, db.id))}>{t("db.panel.retry")}</button>
+    </div>
+  {:else}
+    {@const id = browseId(sid, db.id)}
+    {@const space = keyspaceOf(id)}
+    {#if space.error}
+      <div class="py-1 pl-8 pr-2 text-meta text-bad">{space.error}</div>
+    {:else if space.loading && space.dbs.length === 0}
+      <div class="flex items-center gap-2 py-1 pl-8 text-meta text-muted"><Icon name="loader" size={12} class="animate-spin" />{t("db.panel.reading")}</div>
+    {:else if space.dbs.length === 0}
+      <p class="py-1 pl-8 pr-2 text-meta text-muted">{t("db.redis.noKeys")}</p>
+    {:else}
+      {#each space.dbs as rdb (rdb.db)}
+        {@const bk = `${key(db.id)}#db${rdb.db}`}
+        {@const idx = redisKeysOf(id, rdb.db)}
+        <button
+          type="button"
+          class="flex w-full items-center gap-1 py-0.5 pl-7 pr-2 text-left text-xs hover:bg-edge/40"
+          onclick={() => (open[bk] = !open[bk])}
+          oncontextmenu={(e) => redisDbMenu(e, id, rdb.db)}
+          data-testid="db-redis-db"
+        >
+          <Icon name={open[bk] ? "chevronDown" : "chevronRight"} size={11} class="text-muted" />
+          <Icon name="database" size={12} class="text-muted" />
+          <span class="min-w-0 flex-1 truncate text-text">db{rdb.db}</span>
+          <span class="shrink-0 text-caption text-muted" use:tooltip={t("db.redis.rescan")}>{t("db.redis.keysCount", { n: rdb.keys.toLocaleString() })}</span>
+        </button>
+        {#if open[bk]}
+          {#if idx.scanning}
+            <div class="flex items-center gap-2 py-0.5 pl-10 pr-2 text-meta text-muted" data-testid="db-redis-scanning">
+              <Icon name="loader" size={11} class="animate-spin" />
+              {t("db.redis.scanReading", { n: idx.count.toLocaleString() })}
+            </div>
+          {:else if idx.error}
+            <div class="flex items-center gap-2 py-0.5 pl-10 pr-2 text-meta text-bad" data-testid="db-redis-scan-error">
+              <span class="min-w-0 flex-1 truncate" use:tooltip={idx.error}>{idx.error}</span>
+              <button type="button" class="shrink-0 text-accent hover:underline" onclick={() => void scanRedisKeys(id, rdb.db, false)}>{t("db.panel.retry")}</button>
+            </div>
+          {:else if idx.capped}
+            <p class="py-0.5 pl-10 pr-2 text-meta text-warn" data-testid="db-redis-capped">{t("db.redis.capped", { n: REDIS_KEY_CAP.toLocaleString() })}</p>
+          {:else if idx.names.length === 0}
+            <p class="py-0.5 pl-10 pr-2 text-meta text-muted">{t("db.redis.noKeys")}</p>
+          {:else}
+            {@const q = filter.trim().toLowerCase()}
+            {@const names = q ? idx.names.filter((n) => n.toLowerCase().includes(q)) : idx.names}
+            {#if names.length === 0}
+              <p class="py-0.5 pl-10 pr-2 text-meta text-muted">{t("db.panel.noMatch")}</p>
+            {:else}
+              {@render keytree(db, id, rdb.db, redisTree(names), "", 0)}
+            {/if}
+          {/if}
+          {#if idx.names.length > 0 || idx.error}
+            <button type="button" class="py-0.5 pl-10 pr-2 text-meta text-muted hover:text-text" onclick={() => void scanRedisKeys(id, rdb.db, true)} data-testid="db-redis-rescan">{t("db.redis.rescan")}</button>
+          {/if}
+        {/if}
+      {/each}
+    {/if}
+  {/if}
+{/snippet}
+
 <div class="flex h-full min-h-0 flex-col @container" data-testid="db-panel">
   <div class="flex shrink-0 items-center gap-1 border-b border-edge px-2 py-1">
     <FilterField bind:value={filter} placeholder={t("db.panel.filter")} class="min-w-0 flex-1" shown={null} total={null} />
@@ -361,7 +635,11 @@
             <Icon name={open[k] ? "chevronDown" : "chevronRight"} size={11} />
           </button>
           <button type="button" class="flex min-w-0 flex-1 items-center gap-1.5 text-left" ondblclick={() => onOpen(sessionId, db, "console")} onclick={() => (open[k] = !open[k])}>
-            <Icon name={db.container ? "container" : "database"} size={13} class={db.kind === "postgres" ? "text-accent" : "text-warn"} />
+            {#if db.kind === "redis"}
+              <Icon name="bolt" size={13} class="text-accent" />
+            {:else}
+              <Icon name={db.container ? "container" : "database"} size={13} class={db.kind === "postgres" ? "text-accent" : "text-warn"} />
+            {/if}
             <span class="min-w-0 truncate text-text">{profileTitle(db)}</span>
             {#if prod || db.readOnly}<span class="shrink-0 rounded border border-warn/40 px-1 text-caption text-warn">RO</span>{/if}
             {#if live}<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" use:tooltip={t("db.panel.open")} data-testid="db-live"></span>{/if}
@@ -374,7 +652,9 @@
             <Icon name="dots" size={13} />
           </button>
         </div>
-        {#if open[k]}{@render schema(db)}{/if}
+        {#if open[k]}
+          {#if db.kind === "redis"}{@render rediskeys(db)}{:else}{@render schema(db)}{/if}
+        {/if}
       {/each}
     {/if}
   </div>
@@ -398,6 +678,75 @@
 >
   <p class="text-xs text-muted">{t("db.panel.disconnectBody")}</p>
 </ConfirmDialog>
+<Modal open={keyAct?.act === "ttl"} title={t("db.key.ttlTitle")} width="w-[26rem]" showClose onclose={() => (keyAct = null)}>
+  <div class="space-y-3 p-4 pt-2 text-xs">
+    <p class="text-muted">{t("db.key.ttlBody")}</p>
+    <p class="truncate font-mono text-meta text-text">{keyAct?.name ?? ""}</p>
+    <div class="flex items-center gap-2">
+      <span class="shrink-0 text-muted">{t("db.key.ttlAmount")}</span>
+      <input class="min-w-0 flex-1 rounded border border-edge bg-panel-alt px-2 py-1 font-mono text-text disabled:opacity-40" bind:value={keyTtlAmount} disabled={keyTtlNone} data-testid="db-key-ttl-amount" />
+      <select class="shrink-0 rounded border border-edge bg-panel-alt px-1.5 py-1 text-text disabled:opacity-40" bind:value={keyTtlUnit} disabled={keyTtlNone} data-testid="db-key-ttl-unit">
+        <option value="sec">{t("db.key.ttlUnit.sec")}</option>
+        <option value="min">{t("db.key.ttlUnit.min")}</option>
+        <option value="hour">{t("db.key.ttlUnit.hour")}</option>
+        <option value="day">{t("db.key.ttlUnit.day")}</option>
+      </select>
+    </div>
+    <label class="flex items-center gap-2">
+      <input type="checkbox" bind:checked={keyTtlNone} data-testid="db-key-ttl-none" />
+      <span>{t("db.key.ttlNone")}</span>
+    </label>
+    <div class="flex justify-end gap-2 pt-1">
+      <button type="button" class="rounded border border-edge px-2.5 py-1 text-text hover:border-accent" onclick={() => (keyAct = null)}>{t("common.cancel")}</button>
+      <button type="button" class="rounded bg-accent px-2.5 py-1 font-medium text-panel-alt hover:brightness-110" onclick={() => void applyKeyAct()} data-testid="db-key-ttl-apply">{t("common.apply")}</button>
+    </div>
+  </div>
+</Modal>
+
+<Modal open={keyAct?.act === "rename"} title={t("db.key.renameTitle")} width="w-[28rem]" showClose onclose={() => (keyAct = null)}>
+  <div class="space-y-3 p-4 pt-2 text-xs">
+    <p class="text-muted">{t("db.key.renameBody")}</p>
+    <p class="truncate font-mono text-meta text-text">{keyAct?.name ?? ""}</p>
+    <div class="flex items-center gap-2">
+      <span class="shrink-0 text-muted">{t("db.key.renameLabel")}</span>
+      <input class="min-w-0 flex-1 rounded border border-edge bg-panel-alt px-2 py-1 font-mono text-text" bind:value={keyNewName} data-testid="db-key-rename-name" />
+    </div>
+    <div class="flex justify-end gap-2 pt-1">
+      <button type="button" class="rounded border border-edge px-2.5 py-1 text-text hover:border-accent" onclick={() => (keyAct = null)}>{t("common.cancel")}</button>
+      <button type="button" class="rounded bg-accent px-2.5 py-1 font-medium text-panel-alt hover:brightness-110 disabled:opacity-40" disabled={!keyNewName.trim() || keyNewName.trim() === keyAct?.name} onclick={() => void applyKeyAct()} data-testid="db-key-rename-apply">{t("common.apply")}</button>
+    </div>
+  </div>
+</Modal>
+
+<ConfirmDialog
+  open={keyAct?.act === "delete"}
+  title={t("db.key.deleteTitle")}
+  confirmLabel={t("db.key.delete")}
+  danger
+  onconfirm={() => void applyKeyAct()}
+  oncancel={() => (keyAct = null)}
+>
+  <p class="break-all font-mono text-xs text-text">{keyAct?.name ?? ""}</p>
+  <p class="mt-2 text-xs text-muted">{t("db.key.deleteBody")}</p>
+  {#if prod}<p class="mt-2 text-xs text-danger">{t("db.ask.prod", { server: label })}</p>{/if}
+</ConfirmDialog>
+
+<ConfirmDialog
+  open={lifting !== null}
+  title={t("db.ask.lift", { what: lifting?.command ?? "" })}
+  confirmLabel={t("db.ask.run")}
+  danger
+  onconfirm={() => {
+    const l = lifting;
+    lifting = null;
+    if (l) void runKeyCommand(l.browse, l.command, true);
+  }}
+  oncancel={() => (lifting = null)}
+>
+  <pre class="overflow-auto whitespace-pre-wrap rounded bg-panel-alt p-2 font-mono text-meta text-text">{lifting?.command ?? ""}</pre>
+  <p class="mt-2 text-xs text-warn">{prod ? t("db.ask.liftProdRedis") : t("db.ask.liftProfileRedis")}</p>
+</ConfirmDialog>
+
 <DbForm open={form !== null} {servers} initial={form} fixedPlace onclose={() => (form = null)} />
 <ConfirmDialog
   open={deleting !== null}

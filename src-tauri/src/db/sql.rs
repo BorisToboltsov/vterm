@@ -31,6 +31,7 @@ impl Mode {
     }
 
     /// From `sql_mode` (MySQL) or `standard_conforming_strings` (PostgreSQL).
+    /// Redis has no SQL to read: the mode is never asked of it.
     pub fn parse(kind: DbKind, setting: &str) -> Mode {
         match kind {
             DbKind::Mysql => {
@@ -40,7 +41,7 @@ impl Mode {
                     ansi_quotes: has("ANSI_QUOTES") || has("ANSI"),
                 }
             }
-            DbKind::Postgres => Mode {
+            DbKind::Postgres | DbKind::Redis => Mode {
                 backslash: setting == "off",
                 ansi_quotes: false,
             },
@@ -945,14 +946,23 @@ mod tests {
         let all: Vec<Cases> =
             serde_json::from_str(include_str!("../../../src/lib/db/appsql.cases.json"))
                 .expect("the cases");
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
+        // Redis has no SQL of the window's own (ADR 0099): its commands are
+        // judged by the same list the connection runs them by.
+        let judge = |kind: DbKind, text: &str| -> Checked {
+            if matches!(kind, DbKind::Redis) {
+                crate::db::rediscmd::check(kind, text)
+            } else {
+                of(kind, text)
+            }
+        };
         for cases in all {
             for text in &cases.reads {
-                let c = of(cases.kind, text);
+                let c = judge(cases.kind, text);
                 assert!(c.read && c.safe && c.count == 1, "{text}");
             }
             for text in &cases.changes {
-                let c = of(cases.kind, text);
+                let c = judge(cases.kind, text);
                 assert!(!c.safe && !c.outlasts, "{text}");
             }
         }

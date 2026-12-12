@@ -128,7 +128,7 @@ export interface ForwardRule {
 }
 
 /** Which database server a profile speaks to (mirrors model.rs `DbKind`). */
-export type DbKind = "postgres" | "mysql";
+export type DbKind = "postgres" | "mysql" | "redis";
 
 /**
  * A database a server — or this computer — reaches (ADR 0080; mirrors model.rs
@@ -227,6 +227,93 @@ export interface DbOpened {
 export interface DbConnect {
   opened: DbOpened | null;
   refused: DbSqlError | null;
+}
+
+/** A logical database of a Redis keyspace (mirrors commands/db.rs, ADR 0099). */
+export interface RedisDb {
+  db: number;
+  keys: number;
+  expires: number;
+}
+
+/** The logical databases, or the server's refusal inside the answer. */
+export interface RedisDbs {
+  dbs: RedisDb[];
+  error: DbSqlError | null;
+}
+
+/** One step of `SCAN` (mirrors commands/db.rs, ADR 0099). */
+export interface RedisScan {
+  cursor: number;
+  keys: string[];
+  error: DbSqlError | null;
+}
+
+/** What the tree shows of a key (mirrors commands/db.rs, ADR 0099). */
+export interface RedisKeyInfo {
+  name: string;
+  /** `string`, `hash`, `list`, `set`, `zset`, `stream` — or `none`: gone. */
+  kind: string;
+  ttlMs: number | null;
+}
+
+/** A key's value and what is known of it, one page (mirrors commands/db.rs, ADR 0099). */
+export interface RedisKey {
+  name: string;
+  kind: string;
+  error: DbSqlError | null;
+  encoding: string | null;
+  memory: number | null;
+  total: number | null;
+  ttlMs: number | null;
+  idleS: number | null;
+  /** A string's page: the first 64 KiB. */
+  text: string | null;
+  /** The value was read whole. */
+  whole: boolean;
+  columns: string[];
+  rows: (string | null)[][];
+  /** Where the next page reads on (a cursor, an offset or an id); null — none. */
+  next: string | null;
+}
+
+/** One entry of the slow log (mirrors commands/db.rs, ADR 0100): the verb and the first key alone. */
+export interface RedisSlow {
+  id: number;
+  /** When it ran, unix seconds. */
+  at: number;
+  /** How long it took, microseconds. */
+  us: number;
+  command: string;
+}
+
+/** One client of `CLIENT LIST` (mirrors commands/db.rs, ADR 0100). */
+export interface RedisClient {
+  id: string;
+  addr: string;
+  name: string;
+  ageS: number;
+  idleS: number;
+  db: number;
+  cmd: string;
+}
+
+/** The overview of a Redis server (mirrors commands/db.rs, ADR 0100): what the
+ *  server refused to tell is null — «unavailable», not zero. */
+export interface RedisOverview {
+  error: DbSqlError | null;
+  memory: number | null;
+  /** 0 — no limit. */
+  maxMemory: number | null;
+  policy: string | null;
+  maxConns: number | null;
+  keys: number | null;
+  ops: number | null;
+  hits: number | null;
+  misses: number | null;
+  conns: number | null;
+  slow: RedisSlow[];
+  clients: RedisClient[];
 }
 
 /** Another login of a server (mirrors model.rs `ServerLogin`). */

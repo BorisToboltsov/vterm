@@ -1,7 +1,7 @@
 // Databases (ADR 0080): the window names a tab and a database id; the address,
 // the password and whether it may write are the backend's. Only the store
 // `stores/db` calls these (`vterm/owned-imports`).
-import type { DbApplied, DbConnect, DbOutcome, DbProfile, ServerProfile } from "../types";
+import type { DbApplied, DbConnect, DbOutcome, DbProfile, RedisDbs, RedisKey, RedisKeyInfo, RedisOverview, RedisScan, ServerProfile } from "../types";
 import { call } from "./call";
 
 /** The databases of this computer. */
@@ -48,4 +48,32 @@ export function dbCancel(connId: string): Promise<void> {
 
 export function dbClose(connId: string): Promise<void> {
   return call<void>("db_close", { connId });
+}
+
+// ── Redis typed reads (ADR 0099): the window never writes SQL of its own for
+// Redis — keys and values come through these, keys as their own words.
+
+/** The logical databases with keys in them (`INFO keyspace`). */
+export function dbRedisDbs(connId: string): Promise<RedisDbs> {
+  return call<RedisDbs>("db_redis_dbs", { connId });
+}
+
+/** One step of `SCAN` over a logical database of the connection. */
+export function dbRedisScan(connId: string, db: number, cursor: number, pattern: string | null, count: number): Promise<RedisScan> {
+  return call<RedisScan>("db_redis_scan", { connId, db, cursor, pattern, count });
+}
+
+/** What the tree shows of up to 500 keys of a logical database: their types and TTLs. */
+export function dbRedisKeyInfo(connId: string, db: number, keys: string[]): Promise<RedisKeyInfo[]> {
+  return call<RedisKeyInfo[]>("db_redis_key_info", { connId, db, keys });
+}
+
+/** A key's value by its type, one page; `from` — cursor, offset or id. */
+export function dbRedisKey(connId: string, db: number, key: string, from: string | null): Promise<RedisKey> {
+  return call<RedisKey>("db_redis_key", { connId, db, key, from });
+}
+
+/** The overview of a Redis server: one round, everything it answers. */
+export function dbRedisOverview(connId: string): Promise<RedisOverview> {
+  return call<RedisOverview>("db_redis_overview", { connId });
 }

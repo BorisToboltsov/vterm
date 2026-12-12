@@ -164,6 +164,8 @@
   import DbConsole from "#lib/db/DbConsole.svelte";
   import DbActivityView from "#lib/db/DbActivityView.svelte";
   import DbTableView from "#lib/db/DbTableView.svelte";
+  import DbKeyView from "#lib/db/DbKeyView.svelte";
+  import DbRedisOverview from "#lib/db/DbRedisOverview.svelte";
   import type { TableRef } from "#lib/db/dbtable.ts";
   import { consoleArgv, profileFromContainer, profileTitle, type ContainerSeen } from "#lib/db/dbprofile.ts";
   import { dbViewIcon } from "#lib/db/dbviews.ts";
@@ -186,6 +188,7 @@
     addScratchEditor,
     addProjectView,
     addDbView,
+    renameDbKeyDoc,
     setConsoleText,
     type ProjectAsk,
     setEditorSaveIssue,
@@ -799,7 +802,7 @@
     if (!tab) return;
     const place = tab.kind === "ssh" ? tab.serverId : null;
     const title = profileTitle(db);
-    const id = addDbView(sessionId, tab.kind === "local" ? "local" : "sftp", { place, dbId: db.id, kind: db.kind, view }, view === "console" ? title : `${title} · ${t("db.panel.activity")}`, sql);
+    const id = addDbView(sessionId, tab.kind === "local" ? "local" : "sftp", { place, dbId: db.id, kind: db.kind, view }, view === "console" ? title : `${title} · ${t(db.kind === "redis" ? "db.panel.overview" : "db.panel.activity")}`, sql);
     attachDb(id, { sessionId, place, dbId: db.id, kind: db.kind, view });
     await connectDb(id);
   }
@@ -822,6 +825,20 @@
     const tableKind = catalogOf(place, db.id)?.catalog?.tables.find((x) => x.schema === ref.schema && x.name === ref.name)?.kind ?? "table";
     attachDb(id, { sessionId, place, dbId: db.id, kind: db.kind, view: "table", table: { ref, tableKind, tab, where } });
     if (tab === "structure") showTableTab(id, "structure");
+    await connectDb(id);
+  }
+
+  /**
+   * A Redis key as a document of the panel's own tab (ADR 0099), read on the
+   * tab's browse connection; a key already open is shown, not opened twice.
+   */
+  async function openDbKey(sessionId: string, db: DbProfile, key: string, logical: number) {
+    const tab = findTab(sessionId);
+    if (!tab) return;
+    const place = tab.kind === "ssh" ? tab.serverId : null;
+    const id = addDbView(sessionId, tab.kind === "local" ? "local" : "sftp", { place, dbId: db.id, kind: db.kind, view: "key", key: { db: logical, name: key } }, `${key} · ${profileTitle(db)}`);
+    if (dbDoc(id)) return;
+    attachDb(id, { sessionId, place, dbId: db.id, kind: db.kind, view: "key", key: { name: key, db: logical } });
     await connectDb(id);
   }
 
@@ -3275,6 +3292,7 @@
       {servers}
       onOpen={(sid2, db, view) => void openDb(sid2, db, view)}
       onTable={(sid2, db, ref, view) => void openDbTable(sid2, db, ref, view)}
+      onKey={(sid2, db, key, logical) => void openDbKey(sid2, db, key, logical)}
       onConsoleSql={(sid2, db, sql) => void dbSqlToConsole(sid2, db, sql)}
       onTerminal={(sid2, db) => void dbClientInTerminal(sid2, db)}
     />
@@ -4341,6 +4359,16 @@
                               onopen={(ref, where) => dbProfile && void openDbTable(tab.sessionId, dbProfile, ref, "data", where)}
                               onconsole={(sql) => dbProfile && void dbSqlToConsole(tab.sessionId, dbProfile, `${sql};`)}
                             />
+                          {:else if ed.db.view === "key"}
+                            <DbKeyView
+                              doc={ed}
+                              profile={dbProfile}
+                              serverName={dbServer}
+                              onrename={(name) => ed.db?.key && renameDbKeyDoc(tab.sessionId, ed.id, `${name} · ${dbProfile ? profileTitle(dbProfile) : ""}`.trim(), { db: ed.db.key.db, name })}
+                            />
+                          {:else if ed.db.kind === "redis"}
+                            <!-- A Redis server's overview (ADR 0100): the same document kind, its own view. -->
+                            <DbRedisOverview docId={ed.id} visible={zone?.active === ed.id && tabsState.activeId === tab.sessionId} profile={dbProfile} serverName={dbServer} />
                           {:else}
                             <DbActivityView sessionId={tab.sessionId} docId={ed.id} visible={zone?.active === ed.id && tabsState.activeId === tab.sessionId} profile={dbProfile} serverName={dbServer} />
                           {/if}

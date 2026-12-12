@@ -65,6 +65,9 @@
 
   const d = $derived(dbDoc(doc.id));
   const kind = $derived(doc.db!.kind);
+  // A Redis console (ADR 0098) has no plan, no transaction and no edits: one
+  // command at a time, and nothing of it can be stopped.
+  const redis = $derived(kind === "redis");
   const catalog = $derived(d ? catalogOf(d.place, d.dbId) : null);
   const names = $derived(catalog?.catalog ? completionNames(catalog.catalog) : {});
   const pending = $derived(d ? pendingCount(doc.id) : 0);
@@ -191,7 +194,7 @@
   function historyMenu(e: MouseEvent) {
     const items: MenuItem[] = (d?.history ?? []).slice(0, 20).map((h) => ({
       label: h.length > 80 ? `${h.slice(0, 80).replace(/\s+/g, " ")}…` : h.replace(/\s+/g, " "),
-      onSelect: () => editorApi?.insert(`${h};`),
+      onSelect: () => editorApi?.insert(redis ? h : `${h};`),
     }));
     if (items.length === 0) items.push({ label: t("db.history.empty"), disabled: true, onSelect: () => {} });
     menu = { x: e.clientX, y: e.clientY, items };
@@ -213,6 +216,8 @@
     if (c.cls.confirm === "drop") return t("db.ask.drop", { verb: c.cls.verb });
     if (c.cls.confirm === "alter") return t("db.ask.alter");
     if (c.cls.confirm === "grants") return t("db.ask.grants");
+    if (c.cls.confirm === "flush") return t("db.ask.redisFlush", { verb: c.cls.verb });
+    if (c.cls.confirm === "keys") return t("db.ask.redisKeys");
     return t("db.ask.lift", { what: auditLine(c.cls) });
   }
 
@@ -271,23 +276,25 @@
     >
       <Icon name="listCheck" size={13} />
     </button>
-    {#if d?.running}
+    {#if d?.running && !redis}
       <button type="button" class="flex items-center gap-1 rounded border border-danger/50 px-2 py-0.5 text-danger" onclick={() => void cancelDb(doc.id)} data-testid="db-stop">
         <Icon name="stop" size={12} />{t("db.stop")}
       </button>
     {/if}
-    <button
-      type="button"
-      class="flex items-center gap-1 rounded px-1.5 py-0.5 text-muted enabled:hover:bg-edge enabled:hover:text-text disabled:opacity-40"
-      disabled={!d?.conn || !!d?.running}
-      onclick={planMenu}
-      data-testid="db-plan-menu"
-    >
-      <Icon name="hierarchy" size={13} />{t("db.tab.plan")}<Icon name="chevronDown" size={11} />
-    </button>
-    <button type="button" class="flex items-center gap-1 rounded border border-edge px-1.5 py-0.5 text-meta text-muted hover:text-text" onclick={txMenu} data-testid="db-tx">
-      {d?.tx === "manual" ? t("db.tx.manual") : t("db.tx.auto")}<Icon name="chevronDown" size={11} />
-    </button>
+    {#if !redis}
+      <button
+        type="button"
+        class="flex items-center gap-1 rounded px-1.5 py-0.5 text-muted enabled:hover:bg-edge enabled:hover:text-text disabled:opacity-40"
+        disabled={!d?.conn || !!d?.running}
+        onclick={planMenu}
+        data-testid="db-plan-menu"
+      >
+        <Icon name="hierarchy" size={13} />{t("db.tab.plan")}<Icon name="chevronDown" size={11} />
+      </button>
+      <button type="button" class="flex items-center gap-1 rounded border border-edge px-1.5 py-0.5 text-meta text-muted hover:text-text" onclick={txMenu} data-testid="db-tx">
+        {d?.tx === "manual" ? t("db.tx.manual") : t("db.tx.auto")}<Icon name="chevronDown" size={11} />
+      </button>
+    {/if}
     {#if d?.conn && d.txState !== "none"}
       <span class="text-meta {d.txState === 'aborted' ? 'text-bad' : 'text-warn'}" data-testid="db-tx-state">{d.txState === "aborted" ? t("db.tx.aborted") : t("db.tx.open")}</span>
       {#if d.txState === "open"}
@@ -322,7 +329,7 @@
   {#if !d || d.status !== "ready"}
     <DbStatus docId={doc.id} {profile} />
   {:else if d.failure}
-    <p class="shrink-0 border-b border-edge px-3 py-1.5 text-xs text-warn" data-testid="db-refused">{failureText(d.failure)}</p>
+    <p class="shrink-0 border-b border-edge px-3 py-1.5 text-xs text-warn" data-testid="db-refused">{failureText(d.failure, kind)}</p>
   {/if}
 
   <div class="relative flex min-h-0 flex-1 flex-col">
@@ -349,7 +356,7 @@
     <div class="flex min-h-0 flex-1 flex-col">
       <div class="flex shrink-0 items-center gap-2 border-b border-edge bg-panel-alt px-2 py-1 text-xs">
         <div class="inline-flex overflow-hidden rounded border border-edge" role="tablist">
-          {#each [["result", d?.result ? t("db.tab.resultOf", { rows: d.result.outcome.rows.length, ms: secs(d.result.outcome.elapsedMs) }) : t("db.tab.result")], ["plan", t("db.tab.plan")], ["edits", pending ? t("db.tab.editsOf", { n: pending }) : t("db.tab.edits")]] as [id, label] (id)}
+          {#each [["result", d?.result ? t("db.tab.resultOf", { rows: d.result.outcome.rows.length, ms: secs(d.result.outcome.elapsedMs) }) : t("db.tab.result")], ...(redis ? [] : [["plan", t("db.tab.plan")], ["edits", pending ? t("db.tab.editsOf", { n: pending }) : t("db.tab.edits")]] as [string, string][])] as [id, label] (id)}
             <button
               type="button"
               role="tab"
@@ -471,7 +478,7 @@
 >
   {#if asking}
     <pre class="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-panel-alt p-2 font-mono text-meta text-text">{asking.statement.length > 600 ? `${asking.statement.slice(0, 600)}…` : asking.statement}</pre>
-    {#if asking.check.lift}<p class="mt-2 text-xs text-warn">{prod ? t("db.ask.liftProd") : t("db.ask.liftProfile")}</p>{/if}
+    {#if asking.check.lift}<p class="mt-2 text-xs text-warn">{redis ? (prod ? t("db.ask.liftProdRedis") : t("db.ask.liftProfileRedis")) : prod ? t("db.ask.liftProd") : t("db.ask.liftProfile")}</p>{/if}
     {#if prod}<p class="mt-2 text-xs text-danger">{t("db.ask.prod", { server: serverName })}</p>{/if}
   {/if}
 </ConfirmDialog>

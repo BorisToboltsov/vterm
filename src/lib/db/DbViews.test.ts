@@ -7,10 +7,15 @@ import type { DbOutcome, DbProfile, ServerProfile } from "../types";
 const env = vi.hoisted(() => ({
   ran: [] as { sql: string; writable: boolean }[],
   refuse: null as null | string,
+  thrown: null as null | string,
   saved: [] as unknown[],
   saveError: null as null | string,
   connects: 0,
   reply: null as null | ((sql: string) => object | undefined),
+  dbs: { dbs: [], error: null } as { dbs: { db: number; keys: number; expires: number }[]; error: null },
+  scan: ((_cursor: number) => ({ cursor: 0, keys: [], error: null })) as (cursor: number) => { cursor: number; keys: string[]; error: null },
+  scanCalls: [] as number[],
+  keyReply: null as null | object,
 }));
 
 vi.mock("../api/db", () => {
@@ -34,11 +39,19 @@ vi.mock("../api/db", () => {
     dbQuery: vi.fn(async (_id: string, sql: string, _rows: number, writable: boolean) => {
       env.ran.push({ sql, writable });
       if (sql === env.refuse && !writable) throw "db-read-only: the statement needs read-only lifted";
+      if (env.thrown !== null && sql.trim().split(/\s+/)[0]?.toUpperCase() === env.thrown) throw `db-redis-state: ${env.thrown} changes the state of this connection`;
       return answer({ ...(env.reply?.(sql) ?? {}), ...(writable ? { read: false, affected: 1 } : {}) }) as DbOutcome;
     }),
     dbApply: vi.fn(async () => ({ changed: [], failure: null })),
     dbCancel: vi.fn(async () => {}),
     dbClose: vi.fn(async () => {}),
+    dbRedisDbs: vi.fn(async () => env.dbs),
+    dbRedisScan: vi.fn(async (_id: string, _db: number, cursor: number) => {
+      env.scanCalls.push(cursor);
+      return env.scan(cursor);
+    }),
+    dbRedisKeyInfo: vi.fn(async (_id: string, _db: number, keys: string[]) => keys.map((name) => ({ name, kind: "hash", ttlMs: null }))),
+    dbRedisKey: vi.fn(async () => env.keyReply),
   };
 });
 
@@ -75,19 +88,20 @@ const panelProps = (over: Partial<{ sessionId: string; ready: boolean; place: st
   servers: [] as ServerProfile[],
   onOpen: vi.fn(),
   onTable: vi.fn(),
+  onKey: vi.fn(),
   onConsoleSql: vi.fn(),
   onTerminal: () => {},
   ...over,
 });
 
 let n = 0;
-async function consoleWith(sql: string): Promise<void> {
+async function consoleWith(sql: string, kind: "postgres" | "redis" = "postgres"): Promise<void> {
   const id = `view-${++n}`;
-  store.attachDb(id, { sessionId: "v", place: "srv", dbId: "d", kind: "postgres", view: "console" });
+  store.attachDb(id, { sessionId: "v", place: "srv", dbId: "d", kind, view: "console" });
   await store.connectDb(id);
   await new Promise((r) => setTimeout(r, 30));
   env.ran.length = 0;
-  const doc = { id, content: sql, db: { place: "srv", dbId: "d", kind: "postgres", view: "console" } } as unknown as EditorDoc;
+  const doc = { id, content: sql, db: { place: "srv", dbId: "d", kind, view: "console" } } as unknown as EditorDoc;
   render(DbConsole, { sessionId: "v", doc, profile: profile(), serverName: "db-prod-1", onTerminal: () => {} });
   await fireEvent.click(screen.getByTestId("db-run"));
 }
@@ -148,6 +162,45 @@ describe("console", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Copy as" }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "INSERT statements" }));
     expect(copied.text.at(-1)).toContain('INSERT INTO "invoices"');
+  });
+});
+
+describe("redis console", () => {
+  it("runs a reading command without a question, and draws neither plan nor transaction nor stop", async () => {
+    await consoleWith("GET k", "redis");
+    await waitFor(() => expect(env.ran).toEqual([{ sql: "GET k", writable: false }]));
+    expect(screen.queryByTestId("db-plan-menu")).toBeNull();
+    expect(screen.queryByTestId("db-tx")).toBeNull();
+    expect(screen.queryByTestId("db-stop")).toBeNull();
+  });
+
+  it("asks before a change, and the agreed one goes lifted", async () => {
+    await consoleWith("DEL k", "redis");
+    await screen.findByText("DEL k", { selector: "pre" });
+    expect(env.ran).toEqual([]);
+    await fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    await waitFor(() => expect(env.ran).toEqual([{ sql: "DEL k", writable: true }]));
+  });
+
+  it("asks of an unknown command too — the window has no list of writers", async () => {
+    await consoleWith("JSON.GET k", "redis");
+    await screen.findByText("JSON.GET k", { selector: "pre" });
+    expect(env.ran).toEqual([]);
+  });
+
+  it("asks of FLUSHDB on any server, in its own words", async () => {
+    await consoleWith("FLUSHDB", "redis");
+    await screen.findByText(/every key of the database is erased/);
+    expect(env.ran).toEqual([]);
+  });
+
+  it("shows the refusal of a state command and sends nothing", async () => {
+    env.thrown = "MULTI";
+    await consoleWith("MULTI", "redis");
+    // The window cannot know it of its own: it asks, the backend refuses.
+    await fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    await screen.findByText(/changes the state of this connection/);
+    expect(env.ran).toEqual([{ sql: "MULTI", writable: true }]);
   });
 });
 
@@ -256,6 +309,62 @@ describe("panel", () => {
   });
 });
 
+// The keys of a Redis database in the panel's tree (ADR 0099): read by SCAN
+// once the logical database is opened, grouped by prefix, a key opened as a
+// document of the tab on double-click.
+// The keys of a Redis database in the panel's tree (ADR 0099): read by SCAN
+// once the logical database is opened, grouped by prefix, a key opened as a
+// document of the tab on double-click, the walk taken again from its row.
+describe("redis panel", () => {
+  const redisProfile = (): DbProfile => ({ ...newProfile("redis", "cache"), name: "cache", host: "10.0.0.5", port: 6379 } as DbProfile);
+  let onKey: (sessionId: string, db: DbProfile, key: string, logical: number) => void;
+
+  function open(): void {
+    env.dbs = { dbs: [{ db: 0, keys: 3, expires: 1 }, { db: 1, keys: 1, expires: 0 }], error: null };
+    env.scan = (cursor) => (cursor === 0 ? { cursor: 7, keys: ["session:1", "session:2"], error: null } : { cursor: 0, keys: ["cfg:port"], error: null });
+    env.scanCalls.length = 0;
+    onKey = vi.fn() as unknown as typeof onKey;
+    render(DbPanel, { ...panelProps({ ready: true }), servers: [server([redisProfile()])], onKey });
+  }
+
+  it("lists the logical databases, walks their keys by SCAN and groups them by prefix", async () => {
+    open();
+    await fireEvent.click(screen.getByRole("button", { name: "Show or hide the schema" }));
+    const rows = await screen.findAllByTestId("db-redis-db");
+    expect(rows[0].textContent).toContain("db0");
+    expect(rows[0].textContent).toContain("keys: 3");
+    expect(rows[1].textContent).toContain("db1");
+    expect(rows[1].textContent).toContain("keys: 1");
+    await fireEvent.click(rows[0]);
+    // Two steps of the walk: both cursors asked, in order.
+    await vi.waitFor(() => expect(env.scanCalls).toEqual([0, 7]));
+    // A folder of two keys under one prefix, and a key without it.
+    expect(screen.getByTestId("db-redis-folder").textContent).toContain("2");
+    await fireEvent.click(screen.getByTestId("db-redis-folder"));
+    expect(screen.getAllByTestId("db-redis-key").map((r) => (r.textContent ?? "").trim().split(/\s+/)[0])).toEqual(["1", "2", "cfg:port"]);
+  });
+
+  it("opens the key document of the tab on double-click", async () => {
+    open();
+    await fireEvent.click(screen.getByRole("button", { name: "Show or hide the schema" }));
+    await fireEvent.click((await screen.findAllByTestId("db-redis-db"))[1]);
+    const key = await screen.findByTestId("db-redis-key");
+    await fireEvent.dblClick(key);
+    expect(onKey).toHaveBeenCalledWith("v", expect.objectContaining({ kind: "redis" }), "cfg:port", 1);
+  });
+
+  it("walks the keys again when asked, from the start", async () => {
+    open();
+    await fireEvent.click(screen.getByRole("button", { name: "Show or hide the schema" }));
+    await fireEvent.click((await screen.findAllByTestId("db-redis-db"))[0]);
+    await screen.findAllByTestId("db-redis-key");
+    env.scanCalls.length = 0;
+    await fireEvent.contextMenu((await screen.findAllByTestId("db-redis-db"))[0]);
+    await fireEvent.click(screen.getByRole("menuitem", { name: /Read the keys again/ }));
+    await vi.waitFor(() => expect(env.scanCalls).toEqual([0, 7]));
+  });
+});
+
 // The strip of views tells a connection's documents apart by their icons
 // (ADR 0090): a database document carries its view's, a file stays `file`.
 describe("dbViewIcon", () => {
@@ -263,7 +372,8 @@ describe("dbViewIcon", () => {
     expect(dbViewIcon("table")).toBe("table");
     expect(dbViewIcon("console")).toBe("database");
     expect(dbViewIcon("activity")).toBe("activity");
-    // Four documents of one connection, four icons: no two of them share one.
-    expect(new Set([dbViewIcon("table"), dbViewIcon("console"), dbViewIcon("activity"), "file"])).toHaveLength(4);
+    expect(dbViewIcon("key")).toBe("key");
+    // Five documents of one connection, five icons: no two of them share one.
+    expect(new Set([dbViewIcon("table"), dbViewIcon("console"), dbViewIcon("activity"), dbViewIcon("key"), "file"])).toHaveLength(5);
   });
 });
