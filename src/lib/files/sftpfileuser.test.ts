@@ -25,7 +25,7 @@ vi.mock("@tauri-apps/api/webview", () => ({
 
 import SftpPanel from "./SftpPanel.svelte";
 
-const report = (shell: string | null, files = "boris") => ({ files, login: "boris", shell, hidden: false });
+const report = (shell: string | null, files = "boris") => ({ files, login: "boris", shell, hidden: false, front: "prompt" as const });
 
 async function connected(props: Record<string, unknown> = {}) {
   const view = render(SftpPanel, { props: { embedded: true, sessionId: "s1", sessionReady: true, ...props } });

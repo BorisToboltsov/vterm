@@ -8,11 +8,15 @@
   // picked beside it in a wide panel and in its place in a narrow one.
   // Read while the panel is on screen: every 10 s while something runs, every
   // minute otherwise. Every write asks first, on production in red.
+  // Every wait ends: a folder the shell has not reported, a repository that could
+  // not be found, a call that did not run — each is a state with its way out,
+  // never a loading placeholder for the rest of the session.
   import { untrack } from "svelte";
   import { wideWhen } from "../actions/panelwide.svelte";
   import { tooltip } from "../actions/tooltip";
   import { gitRun } from "../api";
   import { diag } from "../api/diag";
+  import { errorText } from "../diag/diag";
   import { repoRootArgs } from "../git/git";
   import { t } from "../i18n";
   import { gitCwd } from "../pathsync/followcwd";
@@ -21,6 +25,7 @@
   import { clickLink } from "../stores/linkopen.svelte";
   import { listOrder, setListOrder } from "../stores/listview.svelte";
   import { settings } from "../settings/settings.svelte";
+  import type { ExecOutput } from "../types";
   import type { PipelineGroup } from "../pipeline/pipeload";
   import type { Pipeline } from "../pipeline/pipeline";
   import { buildMap } from "../pipeline/pipemap";
@@ -54,7 +59,7 @@
   import { listMenuText, type ListLabels } from "../ui/listtext";
   import { applyView, filterSummary, NO_FILTER, type ListFilter, type ListOrder, type ListSchema } from "../ui/listview";
   import { pollFailed, singleFlight, type PollFailure } from "../ui/poll";
-  import { isActive, logPlaces, logTail, type CiFailure, type CiJob, type CiRun } from "./ciparse";
+  import { isActive, logPlaces, logTail, notRun, repoLookup, type CiFailure, type CiJob, type CiRun } from "./ciparse";
   import { jobsToRead, ownerOf, pipeRows, type HeldJobs, type PipeRow } from "./cipipes";
   import { clock, jobNotes, runOnSchema } from "./cirun";
   import CiPipelines from "./CiPipelines.svelte";
@@ -69,6 +74,7 @@
     prod = false,
     terminalCwd = null,
     followTerminal = false,
+    onEnablePathSync,
     onAsk,
     onOpenFile,
     onOpenSchema,
@@ -85,6 +91,8 @@
     prod?: boolean;
     terminalCwd?: string | null;
     followTerminal?: boolean;
+    /** The shell reports no folder and following is off: turn path sync on — the dock-wide switch, as Git's "No path" offers. */
+    onEnablePathSync?: () => void;
     /** A failed job, its log tail and what it is, to the assistant. */
     onAsk?: (context: string) => void;
     /** A file of the repository, at a line. */
@@ -114,9 +122,15 @@
   const shown = $derived(pickRepo(repos, picked));
   const repo = $derived<Repo | null>(isKnown(shown) ? shown : null);
 
-  type Phase = "idle" | "checking" | "noRepo" | "noRemote" | "unknown" | "problem" | "ready";
+  /** How far the panel got. Each way of getting no further is its own phase, said on
+   *  screen with its way out; `idle` and `checking` are the two still waiting, and both end. */
+  type Phase = "idle" | "noPath" | "checking" | "unfound" | "noGit" | "noRepo" | "noRemote" | "unknown" | "problem" | "ready";
   let phase = $state<Phase>("idle");
   let problem = $state<CiFailure | null>(null);
+  /** Why the pipelines could not be looked for (`unfound`): git's own words, or the backend's. */
+  let unfound = $state<string | null>(null);
+  /** The folder git says holds no repository (`noRepo`): named in the hint, so the person can see which one was looked at. */
+  let notIn = $state<string | null>(null);
   let runs = $state.raw<CiRun[] | null>(null);
   let readAt = 0;
   let failure = $state<PollFailure | null>(null);
@@ -227,22 +241,65 @@
   }
 
   // ── Where the runs are ────────────────────────────────────────────────────
+  /** The folder looked in last: the same one is not asked for again. */
   let located: string | null = null;
+
+  /** A git call that did not run at all answers as one that failed (`notRun`): said here, not thrown past. */
+  const asked = (run: () => Promise<ExecOutput>) => run().catch(notRun);
+
+  /** Nothing of the last repository stands: it is gone, or was not found. */
+  function noRepository() {
+    root = null;
+    group = null;
+    repos = [];
+  }
+
+  /** The terminal is in a repository, but what it is could not be read: `said` is why, and «Retry» asks again. */
+  function couldNotRead(said: string) {
+    noRepository();
+    failure = null;
+    unfound = said;
+    phase = "unfound";
+    diag.warn("ci", "the repository of the terminal's folder could not be read", { said }, aboutSession(sessionId));
+  }
+
+  /**
+   * Find the repository of the terminal's folder. A folder not reported yet is
+   * `noPath` — said at once, asked again once the shell reports one: returning
+   * while the phase was still `idle` kept the panel on its skeleton for the rest
+   * of the session. What git said of the folder is read for what it is
+   * (`repoLookup`): no repository here, no git here, or git's own reason — never
+   * one wording for all three. Each is said on screen of the pipelines, what the
+   * panel went for; git, which looks for them, stands in the hint as the reason.
+   */
   async function locate(force = false) {
     const at = cwd;
-    if (!at || (!force && at === located)) return;
+    if (!at) {
+      located = null;
+      noRepository();
+      phase = "noPath";
+      return;
+    }
+    if (!force && at === located) return;
     located = at;
     phase = "checking";
     problem = null;
-    const top = await gitRun(sessionId, at, repoRootArgs());
+    failure = null;
+    const top = await asked(() => gitRun(sessionId, at, repoRootArgs()));
     if (at !== cwd) return;
-    if (top.exitCode !== 0) {
-      root = null;
-      group = null;
-      repos = [];
+    const looked = repoLookup(top);
+    if (looked.kind === "noRepo") {
+      noRepository();
+      notIn = at;
       phase = "noRepo";
       return;
     }
+    if (looked.kind === "noGit") {
+      noRepository();
+      phase = "noGit";
+      return;
+    }
+    if (looked.kind !== "repo") return void couldNotRead(looked.said);
     const found = top.stdout.trim();
     if (found !== root) {
       // Another repository: nothing of the last one stands.
@@ -256,7 +313,15 @@
       tabPick = null;
     }
     void readPipes();
-    repos = (await repoRemotes(sessionId, found)) ?? [];
+    let foundRepos: RepoRemote[] | null;
+    try {
+      foundRepos = await repoRemotes(sessionId, found);
+    } catch (e) {
+      if (at === cwd) couldNotRead(errorText(e));
+      return;
+    }
+    if (at !== cwd) return;
+    repos = foundRepos ?? [];
     await settle();
   }
 
@@ -264,14 +329,18 @@
   async function settle() {
     runs = null;
     selected = null;
+    failure = null;
     if (!shown) return void (phase = "noRemote");
     if (!repo) return void (phase = "unknown");
     phase = "checking";
-    const said = await checkAuth(sessionId, repo);
+    const r = repo;
+    const said = await checkAuth(sessionId, r);
+    // Another remote was picked meanwhile: this is an answer about the last one.
+    if (r !== repo) return;
     if (said) {
       problem = said;
       phase = "problem";
-      diag.info("ci", "the CI panel cannot read runs here", { cli: CLI[repo.forge], kind: said.kind }, aboutSession(sessionId));
+      diag.info("ci", "the CI panel cannot read runs here", { cli: CLI[r.forge], kind: said.kind }, aboutSession(sessionId));
       return;
     }
     phase = "ready";
@@ -403,7 +472,7 @@
     const top = root;
     if (!top) return;
     for (const place of logPlaces(tail.lines).slice(0, 4)) {
-      const known = await gitRun(sessionId, top, ["rev-parse", "--verify", "-q", `HEAD:${place.path}`]);
+      const known = await asked(() => gitRun(sessionId, top, ["rev-parse", "--verify", "-q", `HEAD:${place.path}`]));
       if (known.exitCode === 0) {
         if (openJob === id && log?.jobId === id) log = { ...log, place };
         return;
@@ -640,10 +709,48 @@
     </button>
   </div>
 
-  {#if !root && (phase === "idle" || phase === "checking")}
+{#snippet retry()}
+  <button
+    type="button"
+    class="flex items-center gap-1 rounded border border-edge px-2 py-0.5 text-xs text-text hover:border-accent"
+    data-testid="ci-retry"
+    onclick={() => void locate(true)}
+  >
+    <Icon name="refresh" size={12} />{t("ci.retry")}
+  </button>
+{/snippet}
+
+  {#if !sessionReady}
+    <EmptyState icon="gitBranch" title={t("ci.connectFirst")} />
+  {:else if !root && (phase === "idle" || phase === "checking")}
     <div class="space-y-2 p-3"><Skeleton /><Skeleton width="85%" /><Skeleton width="70%" /></div>
+  {:else if phase === "noPath"}
+    <!-- The shell has not said where the terminal is (an SSH shell reports it only
+         through path sync): the same way out as Git's "No path". -->
+    <EmptyState icon="gitBranch" title={t("ci.noPath")} hint={t(followTerminal ? "ci.noPathFollowHint" : "ci.noPathHint")}>
+      {#if onEnablePathSync && !followTerminal}
+        <button
+          type="button"
+          class="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-xs font-medium text-panel-alt hover:bg-accent-hover"
+          data-testid="ci-enable-path-sync"
+          onclick={onEnablePathSync}
+        >
+          <Icon name="terminal" size={14} />
+          {t("ci.enablePathSync")}
+        </button>
+      {/if}
+    </EmptyState>
+  <!-- Said of what the panel went for — the pipelines; git, which looks for them, stays in the hint. -->
+  {:else if phase === "unfound"}
+    <EmptyState icon="alert" title={t("ci.pipesUnfound")} hint={unfound ?? undefined}>
+      {@render retry()}
+    </EmptyState>
+  {:else if phase === "noGit"}
+    <EmptyState icon="alert" title={t("ci.pipesNotFound")} hint={t("ci.noGitHint")}>
+      {@render retry()}
+    </EmptyState>
   {:else if phase === "noRepo"}
-    <EmptyState icon="gitBranch" title={t("ci.noRepo")} hint={t("ci.noRepoHint")} />
+    <EmptyState icon="hierarchy" title={t("ci.pipesNotFound")} hint={t("ci.noRepoHint", { path: notIn ?? "" })} />
   {:else if tab === "pipelines"}
     {#if blocked}{@render runsNote()}{/if}
     <CiPipelines
@@ -741,7 +848,10 @@
             />
           {/if}
           <div class="min-h-0 flex-1 overflow-y-auto">
-            {#if !view}
+            {#if !runs && failure}
+              <!-- No list was ever read and the read said why: not a placeholder that waits. -->
+              <p class="px-3 py-2 text-xs text-warn" data-testid="ci-runs-unread">{t("ci.runsUnread")} — {failure.text}</p>
+            {:else if !view}
               <div class="space-y-2 p-3"><Skeleton /><Skeleton width="80%" /></div>
             {:else if !runs?.length}
               <EmptyState icon="rocket" title={t("ci.noRuns")} hint={repo ? repoWebUrl(repo) : undefined} />

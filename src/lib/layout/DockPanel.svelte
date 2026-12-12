@@ -90,7 +90,7 @@
     /** Whether the file panel should follow the terminal's cwd (per-tab toggle). */
     followTerminal?: boolean;
     onToggleFollowTerminal?: () => void;
-    /** Git's "enable path sync": shell cwd reporting without two-way following. */
+    /** Git's and CI's "No path": shell cwd reporting without two-way following. */
     onEnablePathSync?: () => void;
     onOpenFile?: (path: string, name: string, gotoLine?: number) => void;
     onOpenLocalFile?: (path: string) => void;
@@ -235,6 +235,7 @@
     prod={aiProd}
     {terminalCwd}
     {followTerminal}
+    onEnablePathSync={onEnablePathSync}
     onAsk={onAskAi ? (ctx) => onAskAi(ctx, "ci") : undefined}
     onOpenFile={onOpenAt}
     onOpenSchema={onOpenRunSchema}

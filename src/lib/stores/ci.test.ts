@@ -18,6 +18,7 @@ import { captureDiag } from "../api/diag";
 import type { Repo } from "../ci/forge";
 import {
   cancelRun,
+  checkAuth,
   checkWatched,
   ciRuns,
   ciWatch,
@@ -63,6 +64,21 @@ describe("the CI store", () => {
     answer = () => ({ stdout: "", stderr: "gh: Not Found (HTTP 404)", exitCode: 1 });
     const got = await readRuns("s1", repo);
     expect(got).toEqual({ ok: false, failure: { kind: "notFound", text: "gh: Not Found (HTTP 404)" } });
+  });
+
+  it("a call that did not run answers as a failure with the reason — it is never a promise that stays rejected", async () => {
+    answer = () => {
+      throw new Error("exec channel failed: open failed");
+    };
+    const refused = { ok: false, failure: { kind: "failed", text: "exec channel failed: open failed" } };
+    expect(await readRuns("s1", repo)).toEqual(refused);
+    // No verdict on the sign-in: the check itself did not run.
+    expect(await checkAuth("s1", repo)).toEqual({ kind: "failed", text: "exec channel failed: open failed" });
+    // A write that did not run is said as one that did not happen — no toast of success.
+    toastsState.list.length = 0;
+    expect(await cancelRun("s1", repo, run)).toEqual({ kind: "failed", text: "exec channel failed: open failed" });
+    expect(toastsState.list.map((x) => x.message)).toEqual(["The forge did not do it: exec channel failed: open failed"]);
+    expect(ciRuns.bySession.s1).toBeUndefined();
   });
 
   it("a write is recorded, said before and after, and said in the journal", async () => {
