@@ -11,6 +11,11 @@
 // actually use are silent — measured on a stock Mac, zsh emits OSC 7 zero times,
 // because the emitter lives in /etc/zshrc_Apple_Terminal and only loads when
 // $TERM_PROGRAM says Apple_Terminal; PowerShell and cmd.exe emit nothing ever.
+//
+// When the line may be typed is decided before it is: only into a terminal at its
+// own prompt (`setupHeld`, ADR 0096).
+
+import type { ShellFront } from "../files/fileuser";
 
 /**
  * bash/zsh snippet that makes the shell emit OSC 7 (cwd) on every prompt.
@@ -38,6 +43,40 @@ export function osc7SetupDisplay(): string {
  * not typed: path sync goes off with a word why, and turning it on types it again.
  */
 export const SETUP_ANSWER_MS = 6000;
+
+/**
+ * How long a terminal may stay held before the setup is given up on: asked again
+ * after each of {@link SETUP_PAUSES_MS} — their sum — and then following goes off
+ * with a word why. A password change a login forces, a `tmux` attached at login,
+ * a `vim` someone opened while the link came up: each has the terminal, and the
+ * line would be read as its input (ADR 0096).
+ */
+export const SETUP_WAIT_MS = 15_000;
+/** The pauses between one ask and the next; the last one repeats. */
+export const SETUP_PAUSES_MS: readonly number[] = [1_000, 2_000, 3_000, 4_000, 5_000];
+
+/** The buffer a terminal shows: `alternate` is a program's own (vim, less, tmux). */
+export type Screen = "normal" | "alternate";
+
+/**
+ * Whether the line under the terminal's cursor reads as a question for a secret.
+ * The words are `recording::is_password_prompt`'s in the backend — one list in
+ * two places (gate `pathsync.guard`).
+ */
+export function asksSecret(line: string): boolean {
+  const t = line.trimEnd().toLowerCase();
+  return t.endsWith("password:") || t.endsWith("passphrase:") || t.includes("[sudo] password") || t.includes("password for ");
+}
+
+/**
+ * Whether the setup line must not be typed into the terminal now. The server's
+ * tree decides when it says (`front`); the screen is read besides it, because a
+ * shell's own `read -s "Password: "` is no process for the tree to see — and it
+ * stands in where the tree cannot be read.
+ */
+export function setupHeld(front: ShellFront, screen: Screen | null, line: string): boolean {
+  return front === "held" || screen === "alternate" || asksSecret(line);
+}
 
 /**
  * Whether enabling "follow terminal" still has to ask the user to run

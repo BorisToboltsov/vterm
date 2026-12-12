@@ -3,12 +3,15 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   cleanLog,
+  DID_NOT_RUN,
+  didNotRun,
   failureOf,
   githubState,
   gitlabState,
   isActive,
   logPlace,
   logTail,
+  notRun,
   parseCommitSha,
   parseGithubJobs,
   parseGithubRun,
@@ -17,6 +20,7 @@ import {
   parseGitlabJobs,
   parseGitlabPipeline,
   parseGitlabPipelines,
+  repoLookup,
 } from "./ciparse";
 
 const here = (f: string) => readFileSync(join(process.cwd(), "src", "lib", "ci", f), "utf8");
@@ -165,5 +169,32 @@ describe("why a call failed", () => {
     expect(fail(1, "gh: API rate limit exceeded for user (HTTP 403)")).toBe("rateLimit");
     expect(fail(1, "error connecting to api.github.com: dial tcp: lookup api.github.com: no such host")).toBe("offline");
     expect(failureOf({ exitCode: 1, stderr: "\n gh: Something odd (HTTP 500)\nmore", stdout: "" })).toEqual({ kind: "failed", text: "gh: Something odd (HTTP 500)" });
+  });
+
+  it("a call that never reached its program is a failure with its reason — whatever the reason sounds like", () => {
+    const out = notRun("exec channel failed: open failed");
+    expect(out).toEqual({ stdout: "", stderr: "exec channel failed: open failed", exitCode: DID_NOT_RUN });
+    expect(didNotRun(out)).toBe(true);
+    expect(didNotRun({ exitCode: 1 })).toBe(false);
+    expect(failureOf(out)).toEqual({ kind: "failed", text: "exec channel failed: open failed" });
+    // The reason is the backend's, not the forge's: it is not read as a sign-in refused or a lost connection.
+    expect(failureOf(notRun(new Error("the session is gone; no token was sent")))).toEqual({ kind: "failed", text: "the session is gone; no token was sent" });
+    expect(failureOf(notRun("exec channel failed: the connection timed out"))).toEqual({ kind: "failed", text: "exec channel failed: the connection timed out" });
+  });
+
+  it("reads git's answer about a folder for what it is: no repository, no git, or git's own reason", () => {
+    const said = (exitCode: number, stderr: string) => repoLookup({ exitCode, stderr, stdout: "" });
+    expect(said(0, "")).toEqual({ kind: "repo" });
+    expect(said(128, "fatal: not a git repository (or any of the parent directories): .git")).toEqual({ kind: "noRepo" });
+    // No git: a shell's 127 on a server, a program that did not start on this computer.
+    expect(said(127, "bash: line 1: git: command not found")).toEqual({ kind: "noGit" });
+    expect(repoLookup(notRun(new Error("git failed to run: No such file or directory (os error 2)")))).toEqual({ kind: "noGit" });
+    // Any other refusal is git's own first line — here, a repository it would not touch.
+    expect(said(128, "fatal: detected dubious ownership in repository at '/srv/app'")).toEqual({
+      kind: "failed",
+      said: "fatal: detected dubious ownership in repository at '/srv/app'",
+    });
+    expect(said(-1, "git timed out after 30s")).toEqual({ kind: "failed", said: "git timed out after 30s" });
+    expect(said(1, "\n  second line first\n")).toEqual({ kind: "failed", said: "second line first" });
   });
 });

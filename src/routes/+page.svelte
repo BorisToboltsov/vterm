@@ -2356,6 +2356,8 @@
     terminalCwd: (id) => terminalCwd[id] ?? null,
     forgetCwd: (id) => delete terminalCwd[id],
     promptDelayMs: LOGIN_PROMPT_DELAY_MS,
+    screen: (id) => termScreen[id] ?? null,
+    promptLine: (id) => termRefs[id]?.currentPromptLine?.() ?? "",
   });
   // Files named in terminal output (v1.24, ADR 0035): a file opens the way the
   // file panel opens one, a folder in the file panel itself.

@@ -24,8 +24,10 @@ import {
   workflowsArgs,
 } from "../ci/ciapi";
 import {
+  didNotRun,
   failureOf,
   isActive,
+  notRun,
   parseCommitSha,
   parseGithubJobs,
   parseGithubRun,
@@ -48,6 +50,7 @@ import { t } from "../i18n";
 import { settings } from "../settings/settings.svelte";
 import { aboutSession } from "./diag.svelte";
 import { notifyError, notifySuccess } from "./toasts.svelte";
+import type { ExecOutput } from "../types";
 
 /** A read's answer: the value, or why there is none. */
 export type Answer<T> = { ok: true; value: T } | { ok: false; failure: CiFailure };
@@ -57,8 +60,18 @@ const fail = (kind: CiFailure["kind"], text: string): { ok: false; failure: CiFa
 /** How often a watched run is asked where it stands. */
 export const WATCH_MS = 15_000;
 
-async function ask(sessionId: string, args: string[], mirror = false, timeoutSecs = 25) {
-  return ciRun(sessionId, args, timeoutSecs, mirror);
+/**
+ * One call of the CLI, and it always answers: a call that did not run at all —
+ * the session gone, the server refusing a channel — comes back as a program that
+ * failed, with the reason (`notRun`). Thrown on, it left the panel waiting for
+ * an answer that never came: a skeleton that stayed for the whole session.
+ */
+async function ask(sessionId: string, args: string[], mirror = false, timeoutSecs = 25): Promise<ExecOutput> {
+  try {
+    return await ciRun(sessionId, args, timeoutSecs, mirror);
+  } catch (e) {
+    return notRun(e);
+  }
 }
 
 /** The repositories of the directory, from `git remote -v`; null — not a repository, or git said no. */
@@ -111,8 +124,9 @@ export function setHostForge(host: string, forge: Forge): void {
 export async function checkAuth(sessionId: string, repo: Repo): Promise<CiFailure | null> {
   const out = await ask(sessionId, authArgs(repo), false, 15);
   const failure = failureOf(out);
-  // `auth status` answers 1 for "not signed in" without the words of a 401.
-  return failure && failure.kind === "failed" ? { kind: "signedOut", text: failure.text } : failure;
+  // `auth status` answers 1 for "not signed in" without the words of a 401. A
+  // call that did not run says that — it is no verdict on the sign-in.
+  return failure && failure.kind === "failed" && !didNotRun(out) ? { kind: "signedOut", text: failure.text } : failure;
 }
 
 function read<T>(out: { exitCode: number; stdout: string; stderr: string }, parse: (text: string) => T | null): Answer<T> {

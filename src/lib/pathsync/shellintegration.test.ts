@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { needsShellSetup, OSC7_SETUP, osc7SetupDisplay } from "./shellintegration";
+import {
+  asksSecret,
+  needsShellSetup,
+  OSC7_SETUP,
+  osc7SetupDisplay,
+  SETUP_PAUSES_MS,
+  SETUP_WAIT_MS,
+  setupHeld,
+} from "./shellintegration";
 
 describe("OSC7_SETUP", () => {
   it("emits an OSC 7 sequence via printf", () => {
@@ -49,5 +57,34 @@ describe("needsShellSetup", () => {
 
   it("treats an unknown tab kind like SSH (ask rather than silently do nothing)", () => {
     expect(needsShellSetup(undefined, false, false)).toBe(true);
+  });
+});
+
+describe("the line is typed into a terminal at its own prompt, and into nothing else", () => {
+  it("a held terminal is asked again for as long as the pauses add up to", () => {
+    expect(SETUP_PAUSES_MS.reduce((sum, pause) => sum + pause, 0)).toBe(SETUP_WAIT_MS);
+    expect(SETUP_PAUSES_MS.every((pause) => pause > 0)).toBe(true);
+  });
+
+  it("a question for a secret, by the words the recording masks by", () => {
+    for (const asked of ["New password: ", "(current) UNIX password:", "[sudo] password for bob: ", "root@host's password:", "Enter PASSPHRASE:"]) {
+      expect(asksSecret(asked), asked).toBe(true);
+    }
+    for (const notAsked of ["user@host:~$ ", "", "passwords.txt ", "$ passwd", "Enter passphrase length:", "the password is hunter2"]) {
+      expect(asksSecret(notAsked), notAsked).toBe(false);
+    }
+  });
+
+  it("held by the tree, by the screen, or by both — free only when neither says so", () => {
+    expect(setupHeld("prompt", "normal", "user@host:~$ ")).toBe(false);
+    expect(setupHeld("held", "normal", "user@host:~$ ")).toBe(true);
+    // A shell's own `read -s` is no process for the tree to see: the screen says it.
+    expect(setupHeld("prompt", "normal", "New password: ")).toBe(true);
+    expect(setupHeld("prompt", "alternate", "")).toBe(true);
+    // A tree that could not be read is no verdict: the screen decides, and an
+    // ordinary prompt takes the line as before.
+    expect(setupHeld("unknown", null, "")).toBe(false);
+    expect(setupHeld("unknown", "alternate", "")).toBe(true);
+    expect(setupHeld("unknown", null, "Password: ")).toBe(true);
   });
 });

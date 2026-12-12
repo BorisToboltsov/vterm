@@ -126,8 +126,8 @@ pub enum ShellWho {
     Known(String),
 }
 
-/// Reads [`TREE_PROBE`]'s output. Principle 5: a tree it can't place is `Unknown`.
-pub fn who(raw: &str) -> ShellWho {
+/// [`TREE_PROBE`]'s rows, and the pid its own channel runs under.
+fn parsed(raw: &str) -> (Vec<Proc>, Option<i64>) {
     let mut me = None;
     let mut procs = Vec::new();
     for line in raw.lines() {
@@ -137,16 +137,28 @@ pub fn who(raw: &str) -> ShellWho {
             procs.extend(parse_proc(line));
         }
     }
-    let by_pid: HashMap<i64, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    (procs, me)
+}
+
+/// Places the session's terminal: its login process — the connection's one child
+/// with a terminal — and the path from what stands in the foreground of that
+/// terminal up to it, the front process first. `Err` is what a tree that cannot
+/// be placed is to [`who`]: nothing says where the terminal is (`Unknown`), or
+/// something does but the foreground is not listed (`Hidden`).
+fn foreground<'a>(
+    procs: &'a [Proc],
+    me: Option<i64>,
+) -> Result<(&'a Proc, Vec<&'a Proc>), ShellWho> {
+    let by_pid: HashMap<i64, &'a Proc> = procs.iter().map(|p| (p.pid, p)).collect();
     let Some(mut conn) = me else {
-        return ShellWho::Unknown;
+        return Err(ShellWho::Unknown);
     };
     // Up from this probe to the connection's process (the login shell's `-c` may
     // stand between). With `hidepid` that process is not listed — its /proc entry is
     // root's: the pid its children name is all there is, and it is enough.
     for depth in 0.. {
         if depth == MAX_DEPTH {
-            return ShellWho::Unknown;
+            return Err(ShellWho::Unknown);
         }
         match by_pid.get(&conn) {
             Some(p) if !is_ssh_daemon(&p.comm) => conn = p.ppid,
@@ -156,20 +168,20 @@ pub fn who(raw: &str) -> ShellWho {
     // Its one child with a terminal: the session's shell, whose sibling this is.
     let mut shells = procs.iter().filter(|p| p.ppid == conn && !no_tty(&p.tty));
     let (Some(login), None) = (shells.next(), shells.next()) else {
-        return ShellWho::Unknown;
+        return Err(ShellWho::Unknown);
     };
     if login.tpgid <= 0 {
-        return ShellWho::Unknown;
+        return Err(ShellWho::Unknown);
     }
     // The deepest process in the foreground of its terminal under that shell.
     // `sudo` with `use_pty` puts a pty of its own in the chain, so each is asked
     // about its own terminal rather than the shell's.
-    let path_up = |from: &Proc| -> Option<Vec<i64>> {
-        let mut path = vec![from.pid];
+    let path_up = |from: &'a Proc| -> Option<Vec<&'a Proc>> {
+        let mut path = vec![from];
         let mut at = from;
         while at.pid != login.pid {
             at = by_pid.get(&at.ppid)?;
-            path.push(at.pid);
+            path.push(at);
             if path.len() > MAX_DEPTH {
                 return None;
             }
@@ -181,16 +193,52 @@ pub fn who(raw: &str) -> ShellWho {
         .filter(|p| !no_tty(&p.tty) && p.pgid == p.tpgid)
         .filter_map(path_up)
         .max_by_key(Vec::len);
-    let Some(path) = deepest else {
-        return ShellWho::Hidden;
-    };
-    // The innermost shell on that path; a one-off `sudo ls` leaves it unchanged.
-    let shell = path
-        .iter()
-        .filter_map(|pid| by_pid.get(pid))
-        .find(|p| is_shell(&p.comm))
-        .unwrap_or(&login);
-    ShellWho::Known(shell.user.clone())
+    let path = deepest.ok_or(ShellWho::Hidden)?;
+    Ok((login, path))
+}
+
+/// Reads [`TREE_PROBE`]'s output. Principle 5: a tree it can't place is `Unknown`.
+pub fn who(raw: &str) -> ShellWho {
+    let (procs, me) = parsed(raw);
+    match foreground(&procs, me) {
+        // The innermost shell on that path; a one-off `sudo ls` leaves it unchanged.
+        Ok((login, path)) => ShellWho::Known(
+            path.iter()
+                .copied()
+                .find(|p| is_shell(&p.comm))
+                .unwrap_or(login)
+                .user
+                .clone(),
+        ),
+        Err(unplaced) => unplaced,
+    }
+}
+
+/// What the tree says stands in the foreground of the session's terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShellFront {
+    /// A shell, and nothing in front of it: the terminal is at its own prompt.
+    Prompt,
+    /// A program has the terminal — `passwd` at a login, vim, tmux, `su` asking:
+    /// a line typed into it now is read as that program's input.
+    Held,
+    /// The tree could not be read or placed: no answer, and none is implied.
+    Unknown,
+}
+
+/// Reads [`TREE_PROBE`]'s output for what stands in the foreground of the
+/// terminal. A shell in front — the login one, or one reached through `su` or
+/// `sudo -i` — is a prompt; anything else holds the terminal. Principle 5: a tree
+/// it can't place is `Unknown`, never `Prompt` — "at its prompt" is the one
+/// answer a line is typed on, so nothing stands in for it.
+pub fn front(raw: &str) -> ShellFront {
+    let (procs, me) = parsed(raw);
+    match foreground(&procs, me) {
+        Ok((_, path)) if path.first().is_some_and(|p| is_shell(&p.comm)) => ShellFront::Prompt,
+        Ok(_) => ShellFront::Held,
+        Err(_) => ShellFront::Unknown,
+    }
 }
 
 /// The login user [`TREE_PROBE`] reported: the probe's own channel is logged in so.
@@ -199,7 +247,8 @@ pub fn login_of(raw: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// What the file panel is told about who is who.
+/// What the file panel is told about who is who — and, of the terminal, whether
+/// it is at its own prompt (path sync types its setup line only then).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellUser {
@@ -211,6 +260,8 @@ pub struct ShellUser {
     pub shell: Option<String>,
     /// The terminal is someone else, and the server hides who.
     pub hidden: bool,
+    /// What stands in the foreground of the terminal.
+    pub front: ShellFront,
 }
 
 /// The report for a probe's output, with whom the panel works as if not the login user.
@@ -225,6 +276,7 @@ pub fn report(raw: &str, file_user: Option<String>) -> ShellUser {
             ShellWho::Known(user) => Some(user),
             _ => None,
         },
+        front: front(raw),
     }
 }
 
@@ -470,6 +522,113 @@ mod tests {
     }
 
     #[test]
+    fn the_terminal_is_at_its_prompt_while_a_shell_holds_its_foreground() {
+        let at = |rows: &[&str]| front(&tree(rows));
+        assert_eq!(at(&["86 85 86 86 tester pts/0 bash"]), ShellFront::Prompt);
+        // Through `su`, and onto `sudo -i`'s own pty: the shell in front is the one a line goes to.
+        assert_eq!(
+            at(&[
+                "86 85 86 94 tester pts/0 bash",
+                "93 86 93 94 root pts/0 su",
+                "94 93 94 94 deploy pts/0 bash",
+            ]),
+            ShellFront::Prompt
+        );
+        assert_eq!(
+            at(&[
+                "86 85 86 109 tester pts/0 bash",
+                "109 86 109 109 root pts/0 sudo",
+                "110 109 110 111 root pts/1 sudo",
+                "111 110 111 111 root pts/1 bash",
+            ]),
+            ShellFront::Prompt
+        );
+        // A shell standing behind it, in the background, is not what is in front.
+        assert_eq!(
+            at(&[
+                "86 85 86 86 tester pts/0 bash",
+                "95 86 95 86 tester pts/0 sudo",
+                "96 95 96 86 root pts/0 bash",
+            ]),
+            ShellFront::Prompt
+        );
+    }
+
+    #[test]
+    fn a_program_in_front_of_the_terminal_holds_it() {
+        let at = |rows: &[&str]| front(&tree(rows));
+        // The password change a login forces: run by the shell, or in the shell's place.
+        assert_eq!(
+            at(&[
+                "86 85 86 87 tester pts/0 bash",
+                "87 86 87 87 tester pts/0 passwd"
+            ]),
+            ShellFront::Held
+        );
+        assert_eq!(at(&["86 85 86 86 tester pts/0 passwd"]), ShellFront::Held);
+        // `su` asking for a password, a one-off under `sudo -i`, a login straight
+        // into tmux, vim.
+        assert_eq!(
+            at(&["86 85 86 93 tester pts/0 bash", "93 86 93 93 root pts/0 su"]),
+            ShellFront::Held
+        );
+        assert_eq!(
+            at(&[
+                "86 85 86 109 tester pts/0 bash",
+                "109 86 109 109 root pts/0 sudo",
+                "110 109 110 111 root pts/1 sudo",
+                "111 110 111 111 root pts/1 apt",
+            ]),
+            ShellFront::Held
+        );
+        assert_eq!(
+            at(&[
+                "86 85 86 87 tester pts/0 bash",
+                "87 86 87 87 tester pts/0 tmux"
+            ]),
+            ShellFront::Held
+        );
+        assert_eq!(
+            at(&[
+                "86 85 86 95 tester pts/0 bash",
+                "95 86 95 95 tester pts/0 vim"
+            ]),
+            ShellFront::Held
+        );
+    }
+
+    #[test]
+    fn a_tree_that_cannot_be_placed_says_nothing_of_the_prompt() {
+        // No `ps` output (busybox), a daemon it does not know, two terminals — and
+        // `hidepid`: the terminal is placed, but what is in front of it is not listed.
+        for unplaced in [
+            "self=91\nlogin=tester\n",
+            "self=9\nlogin=a\n9 8 9 -1 a ? sh\n8 1 8 -1 a ? tinysshd\n",
+            "garbage",
+        ] {
+            assert_eq!(front(unplaced), ShellFront::Unknown, "{unplaced:?}");
+        }
+        let two = tree(&[
+            "86 85 86 86 tester pts/0 bash",
+            "87 85 87 87 tester pts/1 bash",
+        ]);
+        let hidden = tree(&["86 85 86 94 tester pts/0 bash"]);
+        let after_su = "self=54\nlogin=tester\n\
+                        42 41 42 50 tester pts/0 bash\n\
+                        54 41 54 -1 tester ? sh\n\
+                        55 54 54 -1 tester ? ps\n";
+        assert_eq!(
+            (front(&two), front(&hidden), front(after_su)),
+            (
+                ShellFront::Unknown,
+                ShellFront::Unknown,
+                ShellFront::Unknown
+            )
+        );
+        assert_eq!(front(&tree(&[])), ShellFront::Unknown);
+    }
+
+    #[test]
     fn what_cannot_be_placed_is_unknown_and_implies_nothing() {
         // No `ps` output (busybox), a daemon it does not know, two terminals.
         assert_eq!(who("self=91\nlogin=tester\n"), ShellWho::Unknown);
@@ -502,15 +661,29 @@ mod tests {
                 login: Some("tester".into()),
                 shell: Some("tester".into()),
                 hidden: false,
+                front: ShellFront::Prompt,
             }
         );
         let hidden = tree(&["86 85 86 94 tester pts/0 bash"]);
         let r = report(&hidden, Some("deploy".into()));
         assert_eq!(r.files.as_deref(), Some("deploy"));
         assert!(r.hidden);
-        assert_eq!(r.shell, None);
+        assert_eq!((r.shell, r.front), (None, ShellFront::Unknown));
         let unknown = report("self=1\n", None);
         assert_eq!((unknown.files, unknown.hidden), (None, false));
+        // The report tells a held terminal apart from a prompt: a shell that is
+        // still the terminal's user, with a program in front of it.
+        let held = report(
+            &tree(&[
+                "86 85 86 87 tester pts/0 bash",
+                "87 86 87 87 tester pts/0 passwd",
+            ]),
+            None,
+        );
+        assert_eq!(
+            (held.shell.as_deref(), held.front),
+            (Some("tester"), ShellFront::Held)
+        );
     }
 
     #[test]
@@ -713,6 +886,68 @@ mod live_fileuser {
         until(&mut term, "assword").await;
         type_line(&term, "testpass").await;
         assert_eq!(who_becomes(&handle, &known("root")).await, known("root"));
+    }
+
+    /// Waits until the tree says `want` about the foreground — a change takes the
+    /// shell a moment. What it kept saying, and the tree itself, when it never did.
+    async fn front_becomes(
+        handle: &Handle<AcceptAnyKey>,
+        want: ShellFront,
+    ) -> Result<(), (ShellFront, String)> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let raw = exec_on(handle, TREE_PROBE, &[], 10, None).await.unwrap();
+            let got = front(&raw.stdout);
+            if got == want {
+                return Ok(());
+            }
+            if Instant::now() > end {
+                return Err((got, raw.stdout));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// [`front_becomes`], said as the test's own failure — with the tree that kept saying otherwise.
+    async fn says(handle: &Handle<AcceptAnyKey>, want: ShellFront) {
+        front_becomes(handle, want)
+            .await
+            .unwrap_or_else(|(got, raw)| {
+                panic!("the tree never said {want:?}, only {got:?}:\n{raw}")
+            });
+    }
+
+    /// What path sync asks before it types its setup line (ADR 0096): a program
+    /// that took the terminal — `passwd` asking, `su` asking — is seen, and so is
+    /// the prompt coming back.
+    #[tokio::test]
+    #[ignore]
+    async fn a_program_that_takes_the_terminal_is_seen_until_it_lets_go() {
+        let handle = connect("tester", "testpass").await;
+        let mut term = shell(&handle).await;
+        until(&mut term, "$ ").await;
+        says(&handle, ShellFront::Prompt).await;
+        // A password change, as a login may force one. `passwd` gives the terminal
+        // back only once it is answered (a Ctrl+C left it asking here): wrong
+        // answers, until it lets go.
+        type_line(&term, "passwd").await;
+        until(&mut term, "assword").await;
+        says(&handle, ShellFront::Held).await;
+        let mut back = Err((ShellFront::Held, String::new()));
+        for _ in 0..3 {
+            type_line(&term, "not-the-password").await;
+            back = front_becomes(&handle, ShellFront::Prompt).await;
+            if back.is_ok() {
+                break;
+            }
+        }
+        back.unwrap_or_else(|(got, raw)| panic!("passwd never let go: {got:?}\n{raw}"));
+        // `su` asking, then the shell it opened.
+        type_line(&term, "su - deploy").await;
+        until(&mut term, "assword").await;
+        says(&handle, ShellFront::Held).await;
+        type_line(&term, "deploypass").await;
+        says(&handle, ShellFront::Prompt).await;
     }
 
     /// Needs a server with `hidepid=2`, which takes a privileged container, so it is

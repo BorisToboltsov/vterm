@@ -5,6 +5,7 @@
 // a plausible fill. An answer that is not what the forge sends is null, not an
 // empty list: "no runs" and "could not read" are different things. Pure.
 
+import { errorText } from "../diag/diag";
 import type { Forge } from "./forge";
 
 /** Where a run, a job or a step stands — one vocabulary for both forges. */
@@ -399,6 +400,44 @@ export interface CiFailure {
   text: string;
 }
 
+/** The exit of a call that never reached its program — [`notRun`]. No forge's CLI
+ *  exits with it for a meaning of its own, and `-1` is the backend's own: a timeout. */
+export const DID_NOT_RUN = 255;
+
+/** Whether a call never reached its program (the answer came from `notRun`). */
+export const didNotRun = (out: { exitCode: number }): boolean => out.exitCode === DID_NOT_RUN;
+
+/**
+ * A call that did not run at all — the session gone, the server refusing the
+ * channel — as the answer of a program that failed, with the reason where its
+ * words would be. `call()` has written the rejection; whoever waited for an
+ * answer gets this, not a promise that never settles.
+ */
+export function notRun(err: unknown): { stdout: string; stderr: string; exitCode: number } {
+  return { stdout: "", stderr: errorText(err), exitCode: DID_NOT_RUN };
+}
+
+// ── What git said of a folder ───────────────────────────────────────────────
+
+/** What `git rev-parse --show-toplevel` said of the folder the terminal is in. */
+export type RepoLookup = { kind: "repo" } | { kind: "noRepo" } | { kind: "noGit" } | { kind: "failed"; said: string };
+
+/**
+ * Reads git's answer about a folder. "No repository here" only when git said so:
+ * it answers just as wrongly when it is not installed, when the folder is someone
+ * else's (`dubious ownership`), when it could not run at all. Those are named for
+ * what they are — no git, or git's own first line. The panel called every one of
+ * them "not a git repository", in a folder that was a repository.
+ */
+export function repoLookup(out: { exitCode: number; stdout: string; stderr: string }): RepoLookup {
+  if (out.exitCode === 0) return { kind: "repo" };
+  const said = `${out.stderr}\n${out.stdout}`;
+  // 127 is a shell's "no such command"; locally the program does not start at all.
+  if (out.exitCode === 127 || /^git failed to run:/m.test(said)) return { kind: "noGit" };
+  if (/not a git repository/i.test(said)) return { kind: "noRepo" };
+  return { kind: "failed", said: said.split("\n").map((l) => l.trim()).find(Boolean) ?? "" };
+}
+
 /** Why a `gh`/`glab` call did not answer; null — it did. */
 export function failureOf(out: { exitCode: number; stdout: string; stderr: string }): CiFailure | null {
   if (out.exitCode === 0) return null;
@@ -410,8 +449,9 @@ export function failureOf(out: { exitCode: number; stdout: string; stderr: strin
       .find(Boolean) ??
     out.stdout.trim().split("\n")[0] ??
     "";
-  const kind: CiProblem =
-    out.exitCode === 127
+  const kind: CiProblem = didNotRun(out)
+    ? "failed"
+    : out.exitCode === 127
       ? "missing"
       : out.exitCode === -1
         ? "offline"

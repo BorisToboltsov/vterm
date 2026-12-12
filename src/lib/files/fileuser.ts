@@ -11,6 +11,13 @@
 
 import { sudoAnswer, type SudoAnswer } from "../sudo/sudo";
 
+/**
+ * What stands in the foreground of the terminal, by the server's process tree
+ * (`fileuser::front`): a shell at its own prompt, a program holding it, or a tree
+ * that could not be read — no answer, and none implied.
+ */
+export type ShellFront = "prompt" | "held" | "unknown";
+
 /** What the backend reports (`shell_user`). */
 export interface ShellUserReport {
   /** Whom the file panel works as. */
@@ -21,6 +28,8 @@ export interface ShellUserReport {
   shell: string | null;
   /** The terminal is someone else, and the server hides who (`hidepid`). */
   hidden: boolean;
+  /** What stands in the foreground of the terminal. */
+  front: ShellFront;
 }
 
 /** What the panel shows above its list. */

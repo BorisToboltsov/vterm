@@ -6,6 +6,7 @@ const report = (over: Partial<ShellUserReport> = {}): ShellUserReport => ({
   login: "boris",
   shell: "boris",
   hidden: false,
+  front: "prompt",
   ...over,
 });
 

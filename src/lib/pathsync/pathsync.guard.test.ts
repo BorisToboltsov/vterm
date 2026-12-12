@@ -13,7 +13,8 @@ import { describe, expect, it } from "vitest";
 // consumed — read after, the setup command would land in `port-forward` — a
 // connected session is handed to the flow with it, and a closed one stops
 // following. Each check is a function over the source with comments stripped,
-// and shows it catches its own violation.
+// and shows it catches its own violation. And the words that hold the setup
+// line (ADR 0096) are the recording's, in Rust and here.
 
 const PAGE = join(process.cwd(), "src", "routes", "+page.svelte");
 
@@ -60,6 +61,13 @@ export function connectHook(page: string): string[] {
   return out;
 }
 
+/** The words a function quotes: `is_password_prompt` in the backend, `asksSecret` here. */
+export function quotedWords(src: string, name: string): string[] {
+  const at = [src.indexOf(`fn ${name}(`), src.indexOf(`function ${name}(`)].find((i) => i >= 0) ?? -1;
+  if (at < 0) return [];
+  return src.slice(at, src.indexOf("\n}", at)).match(/"[^"]*"/g)?.sort() ?? [];
+}
+
 describe("path sync per server guard", () => {
   const page = read(PAGE);
 
@@ -77,5 +85,15 @@ describe("path sync per server guard", () => {
     ]);
     const unstopped = page.replace("pathSync.closed(tab.sessionId);", "");
     expect(connectHook(unstopped)).toEqual(["a closed session does not stop following"]);
+  });
+
+  it("a question for a secret is one list: what the recording masks by, and what holds the setup line (ADR 0096)", () => {
+    const recording = quotedWords(read("src-tauri/src/recording.rs"), "is_password_prompt");
+    const setup = quotedWords(read("src/lib/pathsync/shellintegration.ts"), "asksSecret");
+    expect(recording.length).toBeGreaterThan(1);
+    expect(setup).toEqual(recording);
+    // A word changed on one side alone is caught.
+    const drifted = read("src/lib/pathsync/shellintegration.ts").replace('"passphrase:"', '"pass-phrase:"');
+    expect(quotedWords(drifted, "asksSecret")).not.toEqual(recording);
   });
 });
