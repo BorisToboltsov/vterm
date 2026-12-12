@@ -24,7 +24,6 @@ import {
   parseForeign,
   parseIndexes,
   parseSize,
-  pickSession,
   readRefusal,
   rereadRows,
   rowsText,
@@ -276,15 +275,6 @@ describe("a cell's value", () => {
     expect(valueQueries("mysql", orders, "meta", "x").part(1)).toContain("SUBSTRING(CAST(`meta` AS CHAR), 1, 16384)");
     expect(textual("bytea")).toBe(false);
     expect(textual("jsonb")).toBe(true);
-  });
-});
-
-describe("the session the tree reads through", () => {
-  it("keeps the one with its connection, then the tab in focus, then the first", () => {
-    expect(pickSession(["a", "b"], "a", (s) => s === "b")).toBe("b");
-    expect(pickSession(["a", "b"], "b", () => false)).toBe("b");
-    expect(pickSession(["a", "b"], "z", () => false)).toBe("a");
-    expect(pickSession([], "a", () => true)).toBeNull();
   });
 });
 

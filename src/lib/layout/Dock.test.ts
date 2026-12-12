@@ -298,6 +298,36 @@ describe("Dock — panels are kept, not rebuilt", () => {
     expect(mounts).toEqual(["files", "servers", "files"]);
   });
 
+  it("mounts the Databases panel on a session, captioned and replaced by the notice of a dead one", async () => {
+    // A tab's panel since ADR 0097: keyed by the session like every session
+    // panel, not global like the server tree.
+    setDockCollapsed("left", false);
+    const { rerender } = render(Dock, {
+      props: { side: "left", sessionId: "s1", connection: "connected", caption: "deploy@stage", panel },
+    });
+    await fireEvent.click(screen.getByTestId("dock-tab-db"));
+    expect(sessionMounts).toContain("s1/db");
+    expect(screen.getByTestId("dock-session-caption")).toHaveTextContent("deploy@stage");
+    await rerender({ sessionId: "s2" });
+    expect(sessionUnmounts).toContain("s1/db");
+    // A dead session replaces its panels — the Databases one too — with one notice.
+    await rerender({ connection: "offline" });
+    expect(screen.getByTestId("dock-offline")).toBeInTheDocument();
+  });
+
+  it("offers no Databases tab where it cannot work: a container tab has no place of its own", async () => {
+    setDockCollapsed("left", false);
+    const { rerender } = render(Dock, {
+      props: { side: "left", sessionId: "s1", connection: "connected", panel },
+    });
+    expect(screen.getByTestId("dock-tab-db")).toBeInTheDocument();
+    await rerender({ unavailable: ["db"] });
+    expect(screen.queryByTestId("dock-tab-db")).toBeNull();
+    // The dock falls back to what it can show, and the panel is not mounted.
+    expect(screen.getByTestId("dock-tab-servers")).toBeInTheDocument();
+    expect(sessionMounts).not.toContain("s1/db");
+  });
+
   it("keeps the panels of every session on screen, and shows only the focused one's", async () => {
     // Two terminals side by side: the dock follows the pane in focus, and a click
     // on the other pane must flip which panel is visible — not rebuild it.

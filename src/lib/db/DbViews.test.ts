@@ -67,16 +67,17 @@ const profile = (over: Partial<DbProfile> = {}): DbProfile => ({ ...newProfile("
 const server = (databases: DbProfile[]): ServerProfile =>
   ({ id: "srv", alias: "db-prod-1", host: "10.0.0.5", port: 22, username: "ops", tags: [], prod: true, databases }) as unknown as ServerProfile;
 
-/** What the panel is given, nothing of it connected. */
-const panelProps = () => ({
+/** What the panel is given: a tab's session, not connected yet, a server's place. */
+const panelProps = (over: Partial<{ sessionId: string; ready: boolean; place: string | null }> = {}) => ({
+  sessionId: "v",
+  ready: false,
+  place: "srv",
   servers: [] as ServerProfile[],
-  connected: new Set<string>(),
-  sessionFor: () => null,
-  onConnect: vi.fn(),
   onOpen: vi.fn(),
   onTable: vi.fn(),
   onConsoleSql: vi.fn(),
   onTerminal: () => {},
+  ...over,
 });
 
 let n = 0;
@@ -174,27 +175,39 @@ describe("form", () => {
 });
 
 describe("panel", () => {
-  it("lists a server's databases and opens a console", async () => {
+  it("lists its place's databases only — another server's are not shown — and opens a console on its own session", async () => {
     const onOpen = vi.fn();
-    render(DbPanel, { ...panelProps(), servers: [server([profile({ name: "ledger" })])], connected: new Set(["srv"]), onOpen });
-    // The form's test left one at this computer: the server's is the last.
+    render(DbPanel, {
+      ...panelProps(),
+      servers: [server([profile({ name: "ledger" })]), { ...server([profile({ id: "other", name: "elsewhere" })]), id: "srv2", alias: "another" } as unknown as ServerProfile],
+      onOpen,
+    });
     const row = screen.getByText("ledger").closest('[data-testid="db-row"]') as HTMLElement;
     expect(row.textContent).toContain("RO");
+    expect(screen.queryByText("elsewhere")).toBeNull();
     await fireEvent.click(row.querySelector('button[aria-label="Open console"]') as HTMLElement);
-    expect(onOpen).toHaveBeenCalledWith("srv", expect.objectContaining({ id: "d" }), "console");
+    expect(onOpen).toHaveBeenCalledWith("v", expect.objectContaining({ id: "d" }), "console");
   });
 
-  it("opens the form it was asked for once, not again when mounted again", async () => {
-    store.askNewDb("srv", profile({ id: "new", name: "found" }));
-    const first = render(DbPanel, { ...panelProps(), servers: [server([])] });
+  it("opens the form it was asked for once — and only the panel of the tab that was asked", async () => {
+    store.askNewDb("v", "srv", profile({ id: "new", name: "found" }));
+    const mine = render(DbPanel, { ...panelProps(), servers: [server([])] });
     expect(await screen.findByTestId("db-form")).toBeTruthy();
-    first.unmount();
+    mine.unmount();
     render(DbPanel, { ...panelProps(), servers: [server([])] });
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByTestId("db-form")).toBeNull();
+    // Another tab's panel does not take an ask meant for it.
+    store.askNewDb("v2", "srv", profile({ id: "new2", name: "not mine" }));
+    render(DbPanel, { ...panelProps(), servers: [server([])] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId("db-form")).toBeNull();
+    const other = render(DbPanel, { ...panelProps({ sessionId: "v2" }), servers: [server([])] });
+    expect(await screen.findByTestId("db-form")).toBeTruthy();
+    other.unmount();
   });
 
-  it("reads the schema by itself once its place is connected — tables, their columns and keys — and opens a table on double-click", async () => {
+  it("reads the schema by itself once its tab is connected — tables, their columns and keys — and opens a table on double-click", async () => {
     env.reply = (sql) =>
       sql.includes("c.relkind IN")
         ? { rows: [["public", "orders", "r", "1240000"]] }
@@ -205,7 +218,7 @@ describe("panel", () => {
             : sql === "SELECT current_schema()"
               ? { rows: [["public"]] }
               : undefined;
-    const props = { ...panelProps(), servers: [server([profile({ id: "auto", name: "shop" })])], connected: new Set(["srv"]), sessionFor: () => "v" };
+    const props = { ...panelProps({ ready: true }), servers: [server([profile({ id: "auto", name: "shop" })])] };
     render(DbPanel, props);
     await fireEvent.click(screen.getByRole("button", { name: "Show or hide the schema" }));
     await fireEvent.click(await screen.findByText("public"));
@@ -216,20 +229,23 @@ describe("panel", () => {
     const cols = screen.getAllByTestId("db-column-row").map((r) => r.textContent?.replace(/\s+/g, " ").trim());
     expect(cols).toEqual(["id bigint", "customer_id bigint → customers · null"]);
     await fireEvent.dblClick(row);
-    expect(props.onTable).toHaveBeenCalledWith("srv", expect.objectContaining({ id: "auto" }), { schema: "public", name: "orders" }, "data");
+    expect(props.onTable).toHaveBeenCalledWith("v", expect.objectContaining({ id: "auto" }), { schema: "public", name: "orders" }, "data");
     // No console was opened for it.
     expect(props.onOpen).not.toHaveBeenCalled();
   });
 
-  it("connects nothing for a place with no connected tab until asked", async () => {
-    const props = { ...panelProps(), servers: [server([profile({ id: "off", name: "cold" })])] };
-    render(DbPanel, props);
+  it("opens no browse connection while the tab is connecting, and one once it is connected", async () => {
+    const props = { ...panelProps({ ready: false }), servers: [server([profile({ id: "warming", name: "shop" })])] };
+    const view = render(DbPanel, props);
     await fireEvent.click(screen.getByRole("button", { name: "Show or hide the schema" }));
-    expect(await screen.findByText("The server is not connected")).toBeTruthy();
+    expect(await screen.findByTestId("db-tab-connecting")).toBeTruthy();
     await new Promise((r) => setTimeout(r, 20));
     expect(env.connects).toBe(0);
-    await fireEvent.click(screen.getByRole("button", { name: "Connect" }));
-    expect(props.onConnect).toHaveBeenCalledWith("srv");
+    await view.rerender({ ...props, ready: true });
+    await waitFor(() => expect(env.connects).toBe(1));
+    // Still one: the effect that opened it does not open it twice.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(env.connects).toBe(1);
   });
 
   it("takes for a database its image alone, not what stands beside it", () => {

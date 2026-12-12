@@ -224,11 +224,12 @@ const catalogKey = (place: string | null, dbId: string) => `${place ?? "local"}/
 
 export const catalogOf = (place: string | null, dbId: string): DbCatalogState | null => catalogs[catalogKey(place, dbId)] ?? null;
 
-/** A document of the place's database whose connection reads the catalog: a browse connection, else a console. */
-export function openDocOf(place: string | null, dbId: string): string | null {
+/** A document of the tab's database whose connection reads the catalog (ADR 0097):
+ *  the tab's browse connection, else its console. */
+export function openDocOf(sessionId: string, place: string | null, dbId: string): string | null {
   let console: string | null = null;
   for (const [id, d] of Object.entries(docs)) {
-    if (d.place !== place || d.dbId !== dbId || !d.conn) continue;
+    if (d.sessionId !== sessionId || d.place !== place || d.dbId !== dbId || !d.conn) continue;
     if (d.view === "browse") return id;
     if (d.view === "console") console ??= id;
   }
@@ -1116,10 +1117,12 @@ export function dropDb(sessionId: string): void {
   }
 }
 
-/** What the panel is asked from outside: a new profile (⌘K, the Docker panel), with a start. */
-export const dbAsk = $state<{ seq: number; place: string | null; profile: DbProfile | null }>({ seq: 0, place: null, profile: null });
+/** What a tab's panel is asked from outside: a new profile (⌘K, the Docker
+ *  panel), with a start. The panel of that tab — and no other — takes it. */
+export const dbAsk = $state<{ seq: number; sessionId: string | null; place: string | null; profile: DbProfile | null }>({ seq: 0, sessionId: null, place: null, profile: null });
 
-export function askNewDb(place: string | null, profile: DbProfile | null = null): void {
+export function askNewDb(sessionId: string, place: string | null, profile: DbProfile | null = null): void {
+  dbAsk.sessionId = sessionId;
   dbAsk.place = place;
   dbAsk.profile = profile;
   dbAsk.seq++;

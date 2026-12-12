@@ -18,12 +18,17 @@
     open,
     servers,
     initial,
+    fixedPlace = false,
     onclose,
   }: {
     open: boolean;
     servers: ServerProfile[];
     /** The profile to edit, or a new one's start (`place` fixed when editing). */
     initial: { place: string | null; profile: DbProfile; editing: boolean } | null;
+    /** The form was opened from a tab's panel: the place is the panel's own and
+     *  cannot be picked here (ADR 0097) — a database of another server is added
+     *  from that server's tab. */
+    fixedPlace?: boolean;
     onclose: () => void;
   } = $props();
 
@@ -88,11 +93,12 @@
   >
     <label class="block">
       <span class="text-muted">{t("db.form.place")}</span>
-      <select class={input} bind:value={place} disabled={initial?.editing} data-testid="db-form-place">
+      <select class={input} bind:value={place} disabled={initial?.editing || fixedPlace} data-testid="db-form-place">
         <option value={null}>{t("db.here")}</option>
         {#each sortedServers as s (s.id)}<option value={s.id}>{s.alias}</option>{/each}
       </select>
     </label>
+    {#if fixedPlace}<p class="text-meta text-muted">{t("db.form.placeFixed")}</p>{/if}
     <SegmentedControl
       bind:value={kind}
       options={[

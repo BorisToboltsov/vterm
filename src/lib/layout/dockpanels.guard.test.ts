@@ -187,6 +187,15 @@ describe("dock panel guard", () => {
     );
   });
 
+  it("feeds the Databases panel the tab's readiness by the same rule", () => {
+    // ADR 0097: the panel is a tab's, rendered by the page's snippet rather
+    // than DockPanel — so the page itself must hold it back until the tab's
+    // session exists, exactly as `sessionReady` does for the hosted panels.
+    expect(instance(page, "DbPanel"), "DbPanel gets the tab's readiness").toMatch(
+      /ready=\{tab \? dockConnection\(tab\.status\) === "connected" : false\}/,
+    );
+  });
+
   it("a hidden file panel is no target for dropped files", () => {
     // The system's drop is window-wide. While each panel listened for it, a
     // panel hidden behind another dock tab uploaded into a directory the user

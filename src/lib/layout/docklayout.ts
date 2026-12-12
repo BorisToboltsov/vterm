@@ -15,8 +15,8 @@ export type DockSide = "left" | "right" | "bottom";
 export const DOCK_SIDES: readonly DockSide[] = ["left", "right", "bottom"];
 
 /** Every tool panel. `servers` is the saved-server tree, `scenarios` the
- *  recipe library (ADR 0071), `db` the databases (ADR 0080) and `fwd` the
- *  port forwarding (ADR 0088); the rest need a session. */
+ *  recipe library (ADR 0071), `db` the databases (ADR 0080, 0097) and `fwd`
+ *  the port forwarding (ADR 0088); the rest need a session. */
 export type PanelId = "servers" | "db" | "files" | "git" | "docker" | "k8s" | "ci" | "scenarios" | "ai" | "fwd";
 export const PANEL_IDS: readonly PanelId[] = ["servers", "db", "files", "git", "docker", "k8s", "ci", "scenarios", "ai", "fwd"];
 
@@ -30,10 +30,10 @@ export const isDockSide = (v: unknown): v is DockSide =>
  * Whether a panel works on a session. The server tree and the Scenarios panel
  * (ADR 0071: its recipes run on servers of the catalog, not on the tab in
  * focus) are global: they exist with no tab open and are not torn down when
- * the active session changes — every other panel is rebuilt for the session
- * in focus.
+ * the active session changes — every other panel, the Databases one included
+ * since ADR 0097, is rebuilt for the session in focus.
  */
-export const isSessionPanel = (id: PanelId): boolean => id !== "servers" && id !== "scenarios" && id !== "db";
+export const isSessionPanel = (id: PanelId): boolean => id !== "servers" && id !== "scenarios";
 
 export interface DockState {
   /** Tab order. Across the three docks every panel appears exactly once. */
