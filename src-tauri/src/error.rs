@@ -111,6 +111,12 @@ pub enum AppError {
     #[error("db-cancel-failed: {0}")]
     DbCancelFailed(String),
 
+    /// A Redis command that changes the state of this connection — a
+    /// transaction, the protocol, a subscription or a reset (`db-redis-state`).
+    /// vterm keeps the connection's state to itself: these run in redis-cli.
+    #[error("db-redis-state: {0} changes the state of this connection and does not run here")]
+    DbRedisState(String),
+
     /// The login a tab connects with was removed from its server's profile
     /// (`login-gone`, ADR 0074): the tab waits and says so, it does not guess
     /// another login.

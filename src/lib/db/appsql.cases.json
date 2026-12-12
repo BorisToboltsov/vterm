@@ -75,5 +75,18 @@
       "KILL QUERY 42",
       "KILL 42"
     ]
+  },
+  {
+    "kind": "redis",
+    "reads": [],
+    "changes": [
+      "HSET \"session:1\" \"user\" \"amy\"",
+      "HDEL \"session:1\" \"user\"",
+      "SET \"cfg:port\" \"5432\" KEEPTTL",
+      "EXPIRE \"session:1\" 3600",
+      "PERSIST \"session:1\"",
+      "RENAMENX \"session:1\" \"session:2\"",
+      "DEL \"session:1\""
+    ]
   }
 ]

@@ -33,7 +33,7 @@ pub enum Addr {
 impl Addr {
     /// The address of a profile: `host` starting with `/` is a socket —
     /// PostgreSQL's socket folder (its file is `.s.PGSQL.<port>` in it), MySQL's
-    /// socket file itself.
+    /// and Redis's socket file itself.
     pub fn of(kind: crate::model::DbKind, host: &str, port: u16) -> Addr {
         let host = host.trim();
         if host.starts_with('/') {
@@ -41,7 +41,9 @@ impl Addr {
                 crate::model::DbKind::Postgres => {
                     Addr::Unix(format!("{}/.s.PGSQL.{port}", host.trim_end_matches('/')))
                 }
-                crate::model::DbKind::Mysql => Addr::Unix(host.to_string()),
+                crate::model::DbKind::Mysql | crate::model::DbKind::Redis => {
+                    Addr::Unix(host.to_string())
+                }
             }
         } else {
             Addr::Tcp {

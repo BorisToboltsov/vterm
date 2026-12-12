@@ -2,9 +2,10 @@
 // the way the database reads them — a `;` inside a string, a quoted name, a
 // comment or a PostgreSQL dollar-quoted body is not an end. The console runs
 // the statement under the caret, the selection, or all of them one by one: the
-// backend takes one statement at a time.
+// backend takes one statement at a time. Redis (ADR 0098) has no `;`: a command
+// a line, a newline inside `"…"` a value.
 
-export type Dialect = "postgres" | "mysql";
+export type Dialect = "postgres" | "mysql" | "redis";
 
 /** A statement of the text: its words, and where they stand in it. */
 export interface Piece {
@@ -152,6 +153,7 @@ function hasCode(src: string, from: number, to: number, dialect: Dialect): boole
 
 /** The statements of a text, each without its `;`, blanks around it trimmed. */
 export function splitSql(src: string, dialect: Dialect): Piece[] {
+  if (dialect === "redis") return splitRedis(src);
   const ends: number[] = [];
   walk(
     src,
@@ -171,6 +173,56 @@ export function splitSql(src: string, dialect: Dialect): Piece[] {
     while (to > from && /\s/.test(src[to - 1])) to--;
     if (to > from && hasCode(src, from, to, dialect)) out.push({ text: src.slice(from, to), from, to });
     start = end + 1;
+  }
+  return out;
+}
+
+/**
+ * The commands of a Redis text: one a line, as redis-cli reads them — a
+ * newline inside `"…"` is a value, `#` at a word's start runs to the line's
+ * end. Blanks and comment lines are nothing.
+ */
+function splitRedis(src: string): Piece[] {
+  const out: Piece[] = [];
+  let start = 0;
+  let quoted = false;
+  let single = false;
+  let blank = true; // nothing meaningful on this line yet
+  for (let i = 0; i <= src.length; i++) {
+    const c = src[i] ?? "\n";
+    if (quoted && c === "\\") {
+      i++; // the escaped sign is part of the value
+      continue;
+    }
+    if (quoted && c === '"') {
+      quoted = false;
+    } else if (single && c === "'") {
+      single = false;
+    } else if (!quoted && !single) {
+      if (c === '"') {
+        quoted = true;
+        blank = false;
+      } else if (c === "'") {
+        single = true;
+        blank = false;
+      } else if (c === "#" && blank) {
+        // A comment: skip to the line's end.
+        const nl = src.indexOf("\n", i);
+        i = (nl < 0 ? src.length : nl) - 1;
+        continue;
+      } else if (c === "\n") {
+        let from = start;
+        let to = i;
+        while (from < to && /\s/.test(src[from])) from++;
+        while (to > from && /\s/.test(src[to - 1])) to--;
+        if (to > from && !blank) out.push({ text: src.slice(from, to), from, to });
+        start = i + 1;
+        blank = true;
+        continue;
+      } else if (!/\s/.test(c)) {
+        blank = false;
+      }
+    }
   }
   return out;
 }

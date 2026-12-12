@@ -40,9 +40,28 @@ function cases(kind: DbKind) {
   return { kind, reads: [...new Set(reads)], changes: [cancelSql(kind, "42"), terminateSql(kind, "42")] };
 }
 
+/** The commands vterm writes itself over Redis (ADR  0099): its own reads are
+ *  the backend's typed commands, never SQL of the window's — only what a key
+ *  document and the tree's actions build. */
+function redisCases() {
+  return {
+    kind: "redis" as DbKind,
+    reads: [],
+    changes: [
+      'HSET "session:1" "user" "amy"',
+      'HDEL "session:1" "user"',
+      'SET "cfg:port" "5432" KEEPTTL',
+      'EXPIRE "session:1" 3600',
+      'PERSIST "session:1"',
+      'RENAMENX "session:1" "session:2"',
+      'DEL "session:1"',
+    ],
+  };
+}
+
 describe("the app's own SQL", () => {
   it("is the file the backend checks", async () => {
-    const text = JSON.stringify([cases("postgres"), cases("mysql")], null, 2) + "\n";
+    const text = JSON.stringify([cases("postgres"), cases("mysql"), redisCases()], null, 2) + "\n";
     await expect(text).toMatchFileSnapshot("./appsql.cases.json");
   });
 });

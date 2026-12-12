@@ -7,11 +7,12 @@
 // the values (`auditLine`).
 
 import { tokens, type Dialect, type Token } from "./sqlsplit";
+import { classifyRedis } from "./redisclass";
 
 export type SqlClass = "read" | "write" | "ddl" | "admin" | "tx" | "session" | "other";
 
 /** Why a statement is asked about before it runs, on any server. */
-export type ConfirmReason = "noWhere" | "drop" | "alter" | "grants";
+export type ConfirmReason = "noWhere" | "drop" | "alter" | "grants" | "flush" | "keys";
 
 export interface Classified {
   cls: SqlClass;
@@ -84,6 +85,9 @@ const hasExecutableComment = (sql: string, dialect: Dialect): boolean => dialect
 
 /** What one statement does. */
 export function classify(sql: string, dialect: Dialect): Classified {
+  // Redis has no SQL to read: its own judgement, off the command list both
+  // sides hold (ADR 0098).
+  if (dialect === "redis") return classifyRedis(sql);
   const ts = tokens(sql, dialect);
   const first = up(ts[0]);
   let verb = first;

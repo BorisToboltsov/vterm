@@ -4,7 +4,7 @@
 
 import type { DbKind, DbProfile } from "../types";
 
-export const DEFAULT_PORT: Record<DbKind, number> = { postgres: 5432, mysql: 3306 };
+export const DEFAULT_PORT: Record<DbKind, number> = { postgres: 5432, mysql: 3306, redis: 6379 };
 
 /** A new profile of `kind`: the server's own loopback, the usual port. */
 export function newProfile(kind: DbKind, id: string): DbProfile {
@@ -14,8 +14,8 @@ export function newProfile(kind: DbKind, id: string): DbProfile {
     kind,
     host: "127.0.0.1",
     port: DEFAULT_PORT[kind],
-    database: kind === "postgres" ? "postgres" : "",
-    user: kind === "postgres" ? "postgres" : "root",
+    database: kind === "postgres" ? "postgres" : kind === "redis" ? "0" : "",
+    user: kind === "postgres" ? "postgres" : kind === "redis" ? "default" : "root",
     hasSavedPassword: false,
     readOnly: false,
     container: null,
@@ -24,13 +24,15 @@ export function newProfile(kind: DbKind, id: string): DbProfile {
 
 /** The name a profile is shown by: its own, else its database, else its address. */
 export function profileTitle(p: DbProfile): string {
+  if (p.kind === "redis") return p.name.trim() || `${p.host}:${p.port}`;
   return p.name.trim() || p.database.trim() || `${p.host}:${p.port}`;
 }
 
 /** Where it is, in one line: `postgres · 127.0.0.1:5432`. */
 export function profileAddress(p: DbProfile): string {
   const where = p.host.startsWith("/") ? p.host : `${p.host}:${p.port}`;
-  return `${p.kind === "postgres" ? "PostgreSQL" : "MySQL"} · ${where}`;
+  const name = p.kind === "postgres" ? "PostgreSQL" : p.kind === "redis" ? "Redis" : "MySQL";
+  return `${name} · ${where}`;
 }
 
 /** Whether an address is this computer's own: its loopback or a socket (decided again by the backend). */
@@ -76,9 +78,10 @@ export function kindOfImage(image: string): DbKind | null {
   // The last part first: a registry's port is a colon too.
   const name = (image.toLowerCase().split("@")[0].split("/").pop() ?? "").split(":")[0];
   // What stands beside a database is not one.
-  if (/exporter|operator|backup|postgrest|toolkit|router|proxy|client|myadmin|adminer/.test(name)) return null;
+  if (/exporter|operator|backup|postgrest|toolkit|router|proxy|client|myadmin|adminer|insight/.test(name)) return null;
   if (/^(postgres|postgis|timescaledb|timescaledb-ha|pgvector|supabase-postgres|citus|cloudnative-pg)/.test(name)) return "postgres";
   if (/^(mysql|mariadb|percona|percona-server|mysql-server)/.test(name)) return "mysql";
+  if (/^(redis|valkey|keydb)/.test(name)) return "redis";
   return null;
 }
 
@@ -105,11 +108,15 @@ export function profileFromContainer(c: ContainerSeen, id: string): DbProfile | 
   const user =
     kind === "postgres"
       ? c.env.POSTGRES_USER || "postgres"
-      : c.env.MYSQL_USER || c.env.MARIADB_USER || "root";
+      : kind === "redis"
+        ? "default"
+        : c.env.MYSQL_USER || c.env.MARIADB_USER || "root";
   const database =
     kind === "postgres"
       ? c.env.POSTGRES_DB || c.env.POSTGRES_USER || "postgres"
-      : c.env.MYSQL_DATABASE || c.env.MARIADB_DATABASE || "";
+      : kind === "redis"
+        ? "0"
+        : c.env.MYSQL_DATABASE || c.env.MARIADB_DATABASE || "";
   return {
     ...newProfile(kind, id),
     name: c.name,
@@ -122,11 +129,19 @@ export function profileFromContainer(c: ContainerSeen, id: string): DbProfile | 
 }
 
 /**
- * The console the user's own client opens in the terminal: `psql` / `mysql`
- * against the profile's address — or inside its container. The client asks
- * the password itself; it is never on the command line.
+ * The console the user's own client opens in the terminal: `psql` / `mysql` /
+ * `redis-cli` against the profile's address — or inside its container. The
+ * client asks the password itself; it is never on the command line (Redis's:
+ * the user types `AUTH` in it when the server wants one).
  */
 export function consoleArgv(p: DbProfile): string[] {
+  if (p.kind === "redis") {
+    const n = p.database !== "0" && p.database ? ["-n", p.database] : [];
+    const client = p.host.startsWith("/")
+      ? ["redis-cli", "-s", p.host, ...n]
+      : ["redis-cli", "-h", p.host, "-p", String(p.port), ...n];
+    return p.container ? ["docker", "exec", "-it", p.container, ...client] : client;
+  }
   const client =
     p.kind === "postgres"
       ? ["psql", "-U", p.user, ...(p.database ? ["-d", p.database] : [])]

@@ -15,11 +15,11 @@
 // lane). It ends with the tab, the session, or "Disconnect" — never with a
 // table document, which only borrows it.
 
-import { dbApply, dbCancel, dbClose, dbConnect, dbForgetPassword, dbLocalList, dbQuery, dbSaveLocal, setServerDatabases } from "../api/db";
+import { dbApply, dbCancel, dbClose, dbConnect, dbForgetPassword, dbLocalList, dbQuery, dbRedisDbs, dbRedisKey, dbRedisKeyInfo, dbRedisOverview, dbRedisScan, dbSaveLocal, setServerDatabases } from "../api/db";
 import { nullWrittenByCall, writtenByCall } from "../api/call";
 import { swallowed } from "../api/diag";
 import { diag } from "../api/diag";
-import type { DbConnect, DbKind, DbOutcome, DbProfile, DbTx, ServerProfile } from "../types";
+import type { DbConnect, DbKind, DbOutcome, DbProfile, DbTx, RedisDb, RedisKey, RedisKeyInfo, RedisOverview, RedisScan, ServerProfile } from "../types";
 import { settings } from "../settings/settings.svelte";
 import { classify, writes, type Classified } from "../db/sqlclass";
 import { applyFailureText, dbFailure, errorCodeText, failureText, refusedFailure, type DbFailure } from "../db/dberror";
@@ -55,6 +55,7 @@ import {
   type TableStructure,
 } from "../db/dbtable";
 import { explainSql, flatten, parsePlan, resolveAliases, type Plan } from "../db/dbplan";
+import { hashEdit, stringEdit } from "../db/redisedit";
 import { editCount, editStatements, editTarget, NO_EDITS, setCell, sourceTable, toggleDelete, type Edits, type EditTarget, type NotEditable } from "../db/dbedit";
 import {
   activityQueries,
@@ -70,7 +71,7 @@ import {
 } from "../db/dbactivity";
 
 /** A document's view; `browse` — a database's browse connection, shown by no view (ADR 0081). */
-export type DbView = "console" | "activity" | "table" | "browse";
+export type DbView = "console" | "activity" | "table" | "key" | "browse";
 
 export interface DbConnInfo {
   id: string;
@@ -106,6 +107,8 @@ export interface DbEditState {
 
 export interface DbActivityState {
   data: Activity | null;
+  /** A Redis server's overview (ADR 0100): the same document kind, its own answer. */
+  redis: RedisOverview | null;
   at: number | null;
   failedAt: number | null;
   error: string | null;
@@ -135,6 +138,18 @@ export interface DbTableState {
   value: { row: number; col: number; text: string | null; loading: boolean; error: string | null; capped: boolean } | null;
 }
 
+/** A key document (ADR 0099): what it shows, as the value was read. */
+export interface DbKeyState {
+  db: number;
+  name: string;
+  data: RedisKey | null;
+  loading: boolean;
+  error: string | null;
+  /** Field edits waiting to be applied: a field → its value, null — delete. */
+  edits: Record<string, string | null>;
+  applying: boolean;
+}
+
 export interface DbDocState {
   sessionId: string;
   place: string | null;
@@ -158,6 +173,7 @@ export interface DbDocState {
   /** The browse connection a table document reads on; null — its own connection. */
   via: string | null;
   table: DbTableState | null;
+  key: DbKeyState | null;
 }
 
 export interface DbCatalogState {
@@ -173,6 +189,12 @@ let catalogs = $state.raw<Record<string, DbCatalogState>>({});
 let local = $state.raw<DbProfile[]>([]);
 /** Exact row counts asked for, by `place/db#schema.table`: shown in the tree instead of the estimate. */
 let counts = $state.raw<Record<string, number>>({});
+// The Redis key index (ADR 0099): the keyspace of a browse connection, and the
+// names read so far for each of its logical databases — in the window's memory,
+// capped, rebuilt by "Re-read keys".
+let keyspaces = $state.raw<Record<string, { dbs: RedisDb[]; loading: boolean; error: string | null }>>({});
+/** `conn#logical` → the names read (unique, sorted), the scan's course and the cached infos. */
+let keyIndex = $state.raw<Record<string, { names: string[]; cursor: number | null; scanning: boolean; count: number; capped: boolean; error: string | null; infos: Record<string, RedisKeyInfo> }>>({});
 
 function putDoc(docId: string, d: DbDocState | null): void {
   const next = { ...docs };
@@ -224,11 +246,12 @@ const catalogKey = (place: string | null, dbId: string) => `${place ?? "local"}/
 
 export const catalogOf = (place: string | null, dbId: string): DbCatalogState | null => catalogs[catalogKey(place, dbId)] ?? null;
 
-/** A document of the place's database whose connection reads the catalog: a browse connection, else a console. */
-export function openDocOf(place: string | null, dbId: string): string | null {
+/** A document of the tab's database whose connection reads the catalog (ADR 0097):
+ *  the tab's browse connection, else its console. */
+export function openDocOf(sessionId: string, place: string | null, dbId: string): string | null {
   let console: string | null = null;
   for (const [id, d] of Object.entries(docs)) {
-    if (d.place !== place || d.dbId !== dbId || !d.conn) continue;
+    if (d.sessionId !== sessionId || d.place !== place || d.dbId !== dbId || !d.conn) continue;
     if (d.view === "browse") return id;
     if (d.view === "console") console ??= id;
   }
@@ -275,13 +298,15 @@ export function attachDb(
     view: DbView;
     /** A table document: the table, and how it opens. */
     table?: { ref: TableRef; tableKind: TableKind; tab?: DbTableState["tab"]; where?: string };
+    /** A key document (ADR 0099): the key and its logical database. */
+    key?: { name: string; db: number };
   },
 ): void {
   if (docs[docId]) return;
-  const { table, ...rest } = init;
+  const { table, key, ...rest } = init;
   putDoc(docId, {
     ...rest,
-    via: table ? browseId(init.sessionId, init.dbId) : null,
+    via: table || key ? browseId(init.sessionId, init.dbId) : null,
     table: table
       ? {
           ref: table.ref,
@@ -298,6 +323,9 @@ export function attachDb(
           value: null,
         }
       : null,
+    key: key
+      ? { db: key.db, name: key.name, data: null, loading: false, error: null, edits: {}, applying: false }
+      : null,
     conn: null,
     status: "connecting",
     failure: null,
@@ -309,7 +337,7 @@ export function attachDb(
     tx: "auto",
     txState: "none",
     backslashEscapes: init.kind === "mysql",
-    activity: init.view === "activity" ? { data: null, at: null, failedAt: null, error: null, notes: {} } : null,
+    activity: init.view === "activity" ? { data: null, redis: null, at: null, failedAt: null, error: null, notes: {} } : null,
   });
 }
 
@@ -366,10 +394,11 @@ const opening = new Set<string>();
 export async function connectDb(docId: string, password: string | null = null, remember = false): Promise<void> {
   const d = docs[docId];
   if (d?.via) {
-    // A table document connects its browse connection, which reads it once open.
+    // A table or key document connects its browse connection, which reads it once open.
     if (!docs[d.via]) attachDb(d.via, { sessionId: d.sessionId, place: d.place, dbId: d.dbId, kind: d.kind, view: "browse" });
     if (docs[d.via]?.conn) {
-      if (!d.result && !d.running) await readTable(docId);
+      if (!d.result && !d.running && d.table) await readTable(docId);
+      if (!d.key?.data && !d.key?.loading) void readRedisKey(docId);
     } else await connectDb(d.via, password, remember);
     return;
   }
@@ -398,10 +427,17 @@ export async function connectDb(docId: string, password: string | null = null, r
   }
   patch(docId, { conn: { id: opened.connId, version: opened.version, readOnly: opened.readOnly, prod: opened.prod }, status: "ready", failure: null });
   if (opened.rememberFailed) diag.warn("db", "the database password was not kept in the keychain: the next connection asks again");
-  if (d.view === "console" || d.view === "browse") void loadCatalog(d.place, d.dbId, docId);
+  // Redis has no catalog (ADR 0098–0099): the tree reads its keyspace, the
+  // keys themselves by the backend's typed commands.
+  if ((d.view === "console" || d.view === "browse") && d.kind === "redis") void loadRedisDbs(docId);
+  if ((d.view === "console" || d.view === "browse") && d.kind !== "redis") void loadCatalog(d.place, d.dbId, docId);
   if (d.view === "browse") {
-    // The table documents that waited on it.
-    for (const [id, x] of Object.entries(docs)) if (x.via === docId && !x.result && !x.running) void readTable(id);
+    // The documents that waited on it.
+    for (const [id, x] of Object.entries(docs)) {
+      if (x.via !== docId) continue;
+      if (x.table && !x.result && !x.running) void readTable(id);
+      if (x.key && !x.key.data && !x.key.loading) void readRedisKey(id);
+    }
   }
 }
 
@@ -699,7 +735,34 @@ export function readActivity(docId: string): Promise<void> {
       sessions: parseSessions(d.kind, sessions, locks),
       statements: statementsOut && !statementsOut.error ? parseStatements(statementsOut) : null,
     };
-    patch(docId, { activity: { data, at: Date.now(), failedAt: null, error: null, notes } });
+    patch(docId, { activity: { data, redis: null, at: Date.now(), failedAt: null, error: null, notes } });
+  });
+}
+
+/// Read a Redis server's overview once (ADR 0100): the view polls while it is
+/// on screen, the answer of a connection of the document's own.
+export function readRedisOverview(docId: string): Promise<void> {
+  return serial(docId, async () => {
+    const d = docs[docId];
+    if (!d?.conn || !d.activity) return;
+    let got: RedisOverview | null;
+    try {
+      got = await dbRedisOverview(d.conn.id);
+    } catch (e) {
+      lost(docId, e);
+      got = null;
+    }
+    const now = docs[docId];
+    if (!now?.activity) return;
+    patch(docId, {
+      activity: {
+        ...now.activity,
+        redis: got,
+        at: Date.now(),
+        failedAt: got ? null : Date.now(),
+        error: got ? (got.error?.message ?? null) : failureText({ kind: "closed" }),
+      },
+    });
   });
 }
 
@@ -1052,7 +1115,289 @@ export function loadCatalog(place: string | null, dbId: string, docId: string): 
   });
 }
 
-// ── Lifetime ──────────────────────────────────────────────────────────────────
+// ── Redis keys (ADR 0099) ─────────────────────────────────────────────────────
+
+/** The most keys the window indexes of one logical database: past it, the tree
+ * by prefixes is not built — the filter stays. */
+export const REDIS_KEY_CAP = 200_000;
+
+/** The keyspace of a browse connection, as the tree shows it. */
+export const keyspaceOf = (docId: string): { dbs: RedisDb[]; loading: boolean; error: string | null } =>
+  keyspaces[docId] ?? { dbs: [], loading: false, error: null };
+
+/** The names read of a logical database, and the cached infos of its keys. */
+export const redisKeysOf = (docId: string, db: number) =>
+  keyIndex[`${docId}#${db}`] ?? { names: [], cursor: null, scanning: false, count: 0, capped: false, error: null, infos: {} as Record<string, RedisKeyInfo> };
+
+/** What the tree knows of a key: its info, when it was read. */
+export const keyInfoOf = (docId: string, db: number, name: string): RedisKeyInfo | null =>
+  keyIndex[`${docId}#${db}`]?.infos[name] ?? null;
+
+/** Read the keyspace's logical databases (`INFO keyspace`) on a browse connection. */
+export function loadRedisDbs(docId: string): Promise<void> {
+  return serial(docId, async () => {
+    const conn = connOf(docs[docId]);
+    if (!conn) return;
+    keyspaces = { ...keyspaces, [docId]: { dbs: keyspaces[docId]?.dbs ?? [], loading: true, error: null } };
+    const got = await dbRedisDbs(conn.id).catch((e) => {
+      lost(docId, e);
+      return null;
+    });
+    const now = docs[docId];
+    if (!now) return;
+    keyspaces = {
+      ...keyspaces,
+      [docId]: { dbs: got?.dbs ?? keyspaces[docId]?.dbs ?? [], loading: false, error: got?.error?.message ?? null },
+    };
+  });
+}
+
+/** Read every key of a logical database (`SCAN`, one step after another),
+ * stopping at the cap; `reset` — «Re-read keys». A walk cut by a failure keeps
+ * what it read and where it stopped: asked again, it goes on from there. */
+export async function scanRedisKeys(docId: string, db: number, reset: boolean): Promise<void> {
+  const k = `${docId}#${db}`;
+  if (keyIndex[k]?.scanning) return;
+  // A walk that reached its end stays ended: only «Re-read keys» starts over.
+  if (!reset && keyIndex[k] && keyIndex[k].cursor === null) return;
+  if (reset || !keyIndex[k]) {
+    keyIndex = { ...keyIndex, [k]: { names: [], cursor: 0, scanning: false, count: 0, capped: false, error: null, infos: {} } };
+  }
+  const read = async (): Promise<void> => {
+    const conn = connOf(docs[docId]);
+    if (!conn) return;
+    const start = keyIndex[k];
+    const names = [...start.names];
+    const seen = new Set(names);
+    let cursor = start.cursor ?? 0;
+    keyIndex = { ...keyIndex, [k]: { ...start, scanning: true, error: null } };
+    const stop = (next: { error?: string; capped?: boolean; done?: boolean }): void => {
+      names.sort();
+      const now = keyIndex[k];
+      keyIndex = { ...keyIndex, [k]: { ...now, names, cursor: next.done ? null : cursor, count: names.length, scanning: false, capped: next.capped ?? false, error: next.error ?? null } };
+    };
+    // A SCAN walk starts at 0 and ends when the server answers 0 back — the
+    // same 0, read the other way at each end.
+    for (;;) {
+      let step: RedisScan;
+      try {
+        step = await dbRedisScan(conn.id, db, cursor, null, 1000);
+      } catch (e) {
+        lost(docId, e);
+        return stop({ error: failureText({ kind: "closed" }) });
+      }
+      if (step.error) return stop({ error: step.error.message });
+      cursor = step.cursor;
+      for (const name of step.keys) {
+        if (!seen.has(name)) {
+          seen.add(name);
+          names.push(name);
+        }
+      }
+      if (names.length >= REDIS_KEY_CAP) {
+        names.length = REDIS_KEY_CAP;
+        return stop({ capped: true });
+      }
+      const now = keyIndex[k];
+      keyIndex = { ...keyIndex, [k]: { ...now, names: [...names], cursor, count: names.length } };
+      if (cursor === 0) break;
+    }
+    stop({ done: true });
+  };
+  await serial(docId, read);
+}
+
+/** What the tree shows of the keys named: their types and TTLs, in batches,
+ * cached by name. */
+export async function redisKeyInfos(docId: string, db: number, names: readonly string[]): Promise<void> {
+  const k = `${docId}#${db}`;
+  const known = keyIndex[k]?.infos ?? {};
+  const todo = names.filter((n) => known[n] === undefined).slice(0, 500);
+  if (todo.length === 0) return;
+  const read = async (): Promise<void> => {
+    const conn = connOf(docs[docId]);
+    if (!conn) return;
+    const got = await dbRedisKeyInfo(conn.id, db, todo).catch((e) => {
+      lost(docId, e);
+      return null;
+    });
+    if (!got) return;
+    const infos = { ...(keyIndex[k]?.infos ?? {}) };
+    for (const info of got) infos[info.name] = info;
+    const now = keyIndex[k];
+    if (now) keyIndex = { ...keyIndex, [k]: { ...now, infos } };
+  };
+  await serial(docId, read);
+}
+
+/** Read a key document's value from the start (the browse connection's own lane). */
+export function readRedisKey(docId: string): Promise<void> {
+  return serial(laneOf(docId), async () => {
+    const d = docs[docId];
+    const conn = connOf(d);
+    if (!d?.key || !conn) return;
+    patch(docId, { key: { ...d.key, loading: true, error: null } });
+    const got = await dbRedisKey(conn.id, d.key.db, d.key.name, null).catch((e) => {
+      lost(docId, e);
+      return null;
+    });
+    const now = docs[docId];
+    if (!now?.key) return;
+    patch(docId, {
+      key: { ...now.key, data: got, loading: false, error: got?.error?.message ?? null, edits: {} },
+    });
+  });
+}
+
+/** Read the next page of a key document's collection. */
+export function readMoreRedisKey(docId: string): Promise<void> {
+  return serial(laneOf(docId), async () => {
+    const d = docs[docId];
+    const conn = connOf(d);
+    if (!d?.key?.data || !d.key.data.next || !conn) return;
+    const from = d.key.data.next;
+    patch(docId, { key: { ...d.key, loading: true } });
+    const got = await dbRedisKey(conn.id, d.key.db, d.key.name, from).catch((e) => {
+      lost(docId, e);
+      return null;
+    });
+    const now = docs[docId];
+    if (!now?.key || !got || !now.key.data) return;
+    if (got.error) {
+      patch(docId, { key: { ...now.key, loading: false, error: got.error.message } });
+      return;
+    }
+    patch(docId, {
+      key: {
+        ...now.key,
+        loading: false,
+        data: { ...got, rows: [...now.key.data.rows, ...got.rows], total: got.total ?? now.key.data.total },
+      },
+    });
+  });
+}
+
+/** The field a string's own value is edited as (its column's name). */
+export const KEY_VALUE_FIELD = "value";
+
+/** The statements the pending key edits become (shown before they run). */
+export function pendingKeyStatements(docId: string): string[] {
+  const d = docs[docId];
+  if (!d?.key?.data) return [];
+  const key = d.key.name;
+  // A string's value alone; a hash's fields. The other types read only.
+  if (d.key.data.text !== null) {
+    const value = d.key.edits[KEY_VALUE_FIELD];
+    return value === undefined || value === null ? [] : [stringEdit(key, value)];
+  }
+  return Object.entries(d.key.edits).map(([field, value]) => hashEdit(key, field, value));
+}
+
+export const pendingKeyCount = (docId: string): number => Object.keys(docs[docId]?.key?.edits ?? {}).length;
+
+export function setKeyEdit(docId: string, field: string, value: string | null): void {
+  const d = docs[docId];
+  if (d?.key && !d.key.applying) patch(docId, { key: { ...d.key, edits: { ...d.key.edits, [field]: value } } });
+}
+
+export function discardKeyEdits(docId: string): void {
+  const d = docs[docId];
+  if (d?.key) patch(docId, { key: { ...d.key, edits: {} } });
+}
+
+/** Apply the pending key edits (ADR 0099): one command after another, the
+ * first error stops the rest. `writable` — the lock lifted for them all. */
+export function applyKeyEdits(docId: string, writable: boolean): Promise<boolean> {
+  return serial(laneOf(docId), async () => {
+    const d = docs[docId];
+    const conn = connOf(d);
+    if (!d?.key || !conn) return false;
+    const statements = pendingKeyStatements(docId);
+    if (statements.length === 0) return false;
+    patch(docId, { key: { ...d.key, applying: true } });
+    let error: string | null = null;
+    try {
+      const { failure } = await dbApply(conn.id, statements, writable);
+      if (failure) error = applyFailureText(failure);
+    } catch (e) {
+      error = failureText(lost(docId, e));
+    }
+    const now = docs[docId];
+    if (!now?.key) return error === null;
+    if (error !== null) {
+      patch(docId, { key: { ...now.key, applying: false } });
+      return false;
+    }
+    diag.info("db", "key edits applied", { count: statements.length });
+    patch(docId, { key: { ...now.key, applying: false, edits: {} } });
+    // The tree's knowledge of the key went stale with what was just written.
+    if (d.via) forgetKeyInfos(d.via, now.key.db, [now.key.name]);
+    queueMicrotask(() => void readRedisKey(docId));
+    return true;
+  });
+}
+
+/** The tree's knowledge of keys went stale: their infos are read again when shown. */
+export function forgetKeyInfos(docId: string, db: number, names: string[]): void {
+  const k = `${docId}#${db}`;
+  const now = keyIndex[k];
+  if (!now) return;
+  const infos = { ...now.infos };
+  for (const n of names) delete infos[n];
+  keyIndex = { ...keyIndex, [k]: { ...now, infos } };
+}
+
+/** Keys the index held are gone, or a key took a new name (ADR 0099): the rows
+ * and the infos follow at once — a walk in course keeps its own course. */
+export function forgetKeys(docId: string, db: number, gone: string[], renamed: { from: string; to: string }[] = []): void {
+  const k = `${docId}#${db}`;
+  const now = keyIndex[k];
+  if (!now) return;
+  const goneSet = new Set(gone);
+  const renames = new Map(renamed.map((r) => [r.from, r.to]));
+  const names = now.names.filter((n) => !goneSet.has(n)).map((n) => renames.get(n) ?? n).sort();
+  const infos = { ...now.infos };
+  for (const n of gone) delete infos[n];
+  for (const r of renamed) {
+    delete infos[r.from];
+    delete infos[r.to];
+  }
+  keyIndex = { ...keyIndex, [k]: { ...now, names, infos, count: names.length } };
+}
+
+/** A key document's key was renamed: the document follows the new name. */
+export function renameKeyDoc(docId: string, name: string): void {
+  const d = docs[docId];
+  if (d?.key) patch(docId, { key: { ...d.key, name, edits: {} } });
+  queueMicrotask(() => void readRedisKey(docId));
+}
+
+/** One command over a key — its expiry, its name, its deletion (ADR 0099).
+ * The view asks its own question first; `writable` — the lock lifted for it,
+ * asked for when the answer below was `"readOnly"`. */
+export function redisKeyCommand(docId: string, command: string, writable = false): Promise<RunAnswer> {
+  return serial(laneOf(docId), async () => {
+    const d = docs[docId];
+    const conn = connOf(d);
+    if (!d || !conn) return null;
+    const cls = classify(command, d.kind);
+    patch(docId, { running: { statement: command, since: Date.now() }, failure: null });
+    try {
+      const outcome = await dbQuery(conn.id, command, 1, writable);
+      stands(docId, outcome);
+      const now = docs[docId];
+      if (!now) return null;
+      const result: DbResult = { statement: command, cls, outcome, at: Date.now() };
+      patch(docId, { running: null, result });
+      return result;
+    } catch (e) {
+      const f = lost(docId, e);
+      const needsLift = f.kind === "readOnly" && !writable;
+      patch(docId, { running: null, failure: needsLift ? null : f });
+      return needsLift ? "readOnly" : null;
+    }
+  });
+}
 
 /** Close a document's connection and forget it. */
 export function closeDbDoc(docId: string): void {
@@ -1073,7 +1418,7 @@ export function forgetDb(sessionId: string): void {
 
 /** Whether a tab is running a statement or connecting: it cannot move to another window mid-way. */
 export function dbRunning(sessionId: string): boolean {
-  return Object.entries(docs).some(([id, d]) => d.sessionId === sessionId && (d.running !== null || d.edit.applying || opening.has(id)));
+  return Object.entries(docs).some(([id, d]) => d.sessionId === sessionId && (d.running !== null || d.edit.applying || d.key?.applying || opening.has(id)));
 }
 
 /** What closing a document would lose: a statement on its way, an open transaction, edits not applied. */
@@ -1082,9 +1427,10 @@ export type DbWork = "running" | "tx" | "edits";
 export function dbWork(docId: string): DbWork | null {
   const d = docs[docId];
   if (!d) return null;
-  if (d.running || d.edit.applying) return "running";
+  if (d.running || d.edit.applying || d.key?.applying) return "running";
   if (d.conn && d.txState !== "none") return "tx";
-  return editCount(d.edit.edits) > 0 ? "edits" : null;
+  if (editCount(d.edit.edits) > 0 || Object.keys(d.key?.edits ?? {}).length > 0) return "edits";
+  return null;
 }
 
 /** The documents of a tab whose work would be lost with it. */
@@ -1102,8 +1448,12 @@ export function peekDb(sessionId: string): Record<string, DbDocState> {
 export function adoptDb(arrived: Record<string, DbDocState> | undefined): void {
   for (const [id, d] of Object.entries(arrived ?? {})) {
     putDoc(id, { ...d, running: null });
-    // The catalog is this window's own: it has none of this database yet.
-    if (d.conn && (d.view === "console" || d.view === "browse") && !catalogs[catalogKey(d.place, d.dbId)]) void loadCatalog(d.place, d.dbId, id);
+    // The catalog and the keyspace are this window's own: it has none of this database yet.
+    if (d.conn && (d.view === "console" || d.view === "browse")) {
+      if (d.kind === "redis") void loadRedisDbs(id);
+      else if (!catalogs[catalogKey(d.place, d.dbId)]) void loadCatalog(d.place, d.dbId, id);
+    }
+    if (d.key && !d.key.data) void readRedisKey(id);
   }
 }
 
@@ -1116,10 +1466,12 @@ export function dropDb(sessionId: string): void {
   }
 }
 
-/** What the panel is asked from outside: a new profile (⌘K, the Docker panel), with a start. */
-export const dbAsk = $state<{ seq: number; place: string | null; profile: DbProfile | null }>({ seq: 0, place: null, profile: null });
+/** What a tab's panel is asked from outside: a new profile (⌘K, the Docker
+ *  panel), with a start. The panel of that tab — and no other — takes it. */
+export const dbAsk = $state<{ seq: number; sessionId: string | null; place: string | null; profile: DbProfile | null }>({ seq: 0, sessionId: null, place: null, profile: null });
 
-export function askNewDb(place: string | null, profile: DbProfile | null = null): void {
+export function askNewDb(sessionId: string, place: string | null, profile: DbProfile | null = null): void {
+  dbAsk.sessionId = sessionId;
   dbAsk.place = place;
   dbAsk.profile = profile;
   dbAsk.seq++;

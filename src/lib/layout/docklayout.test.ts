@@ -67,11 +67,12 @@ describe("guards and bounds", () => {
     expect(isDockSide("top")).toBe(false);
   });
 
-  it("treats the server tree, the Scenarios and the Databases panels as the global panels", () => {
+  it("treats the server tree and the Scenarios panel as the global panels", () => {
     expect(isSessionPanel("servers")).toBe(false);
     expect(isSessionPanel("scenarios")).toBe(false);
-    expect(isSessionPanel("db")).toBe(false);
-    for (const id of PANEL_IDS.filter((p) => p !== "servers" && p !== "scenarios" && p !== "db")) expect(isSessionPanel(id)).toBe(true);
+    // The Databases panel is a tab's since ADR 0097: it shows the databases of
+    // the focused pane's place, so with no tab it is not offered at all.
+    for (const id of PANEL_IDS.filter((p) => p !== "servers" && p !== "scenarios")) expect(isSessionPanel(id)).toBe(true);
   });
 
   it("clamps values and dock sizes", () => {
@@ -457,7 +458,7 @@ describe("what a dock shows", () => {
   it("offers session panels only while there is a session", () => {
     const d = movePanel(defaultDocks(), "docker", "left");
     expect(availablePanels(d.left, true)).toEqual(["servers", "db", "docker"]);
-    expect(availablePanels(d.left, false)).toEqual(["servers", "db"]);
+    expect(availablePanels(d.left, false)).toEqual(["servers"]);
     expect(availablePanels(d.right, false)).toEqual([]);
   });
 

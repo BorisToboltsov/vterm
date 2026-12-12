@@ -1,7 +1,8 @@
 # Disposable databases behind a disposable sshd (see e2e/db/Dockerfile): the
-# live tests reach PostgreSQL, MySQL and MariaDB through SSH channels — TCP to
-# their compose names, PostgreSQL also through its socket — and PostgreSQL
-# directly at 127.0.0.1:15432, as a database of this computer.
+# live tests reach PostgreSQL, MySQL, MariaDB and Redis through SSH channels —
+# TCP to their compose names, PostgreSQL also through its socket — and
+# PostgreSQL and Redis directly at 127.0.0.1:15432 / :16379, as databases of
+# this computer.
 #
 # The logins are in this file, so both ports are published on the loopback
 # address alone and the sshd forwards to these databases alone (db.conf).
@@ -59,6 +60,18 @@ services:
       interval: 3s
       timeout: 3s
       retries: 40
+  redis:
+    image: redis:7.4-alpine
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      - REDIS_PASSWORD=vtermpass
+    ports:
+      - "127.0.0.1:16379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
 volumes:
   pgsock:

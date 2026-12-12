@@ -164,11 +164,13 @@
   import DbConsole from "#lib/db/DbConsole.svelte";
   import DbActivityView from "#lib/db/DbActivityView.svelte";
   import DbTableView from "#lib/db/DbTableView.svelte";
-  import { pickSession, type TableRef } from "#lib/db/dbtable.ts";
+  import DbKeyView from "#lib/db/DbKeyView.svelte";
+  import DbRedisOverview from "#lib/db/DbRedisOverview.svelte";
+  import type { TableRef } from "#lib/db/dbtable.ts";
   import { consoleArgv, profileFromContainer, profileTitle, type ContainerSeen } from "#lib/db/dbprofile.ts";
   import { dbViewIcon } from "#lib/db/dbviews.ts";
   import { parsePorts } from "#lib/docker/dockernet.ts";
-  import { askNewDb, attachDb, browseDoc, catalogOf, connectDb, dbDoc, dbRunning, dbWork, dbWorking, dropDb, forgetDb, loadLocalDbs, profilesOf, readTable, showTableTab } from "#lib/stores/db.svelte.ts";
+  import { askNewDb, attachDb, catalogOf, connectDb, dbDoc, dbRunning, dbWork, dbWorking, dropDb, forgetDb, loadLocalDbs, profilesOf, readTable, showTableTab } from "#lib/stores/db.svelte.ts";
   import type { DbProfile } from "#lib/types.ts";
   import NewProjectDialog from "#lib/scenarios/NewProjectDialog.svelte";
   import { folderName, isPinned as isProjectPinned, togglePin, type ProjectBookmark } from "#lib/scenarios/bookmarks.ts";
@@ -186,6 +188,7 @@
     addScratchEditor,
     addProjectView,
     addDbView,
+    renameDbKeyDoc,
     setConsoleText,
     type ProjectAsk,
     setEditorSaveIssue,
@@ -591,6 +594,13 @@
   // The session the docks' session panels work on — the tab in focus. Null with
   // no tab open: the docks then offer only the server tree.
   const dockSessionId = $derived(activeTab ? activeTab.sessionId : null);
+  // A container tab has no place of its own: the Databases panel, which shows
+  // the place of the tab it stands on, is not offered for it (ADR 0097).
+  const dockUnavailable = $derived(activeTab?.attach ? (["db"] as const) : []);
+  // The Databases panel can be worked with: a tab in focus that is not a
+  // container, and the panel not hidden in settings. The same flag gates both
+  // ⌘K commands and the Docker panel's "Add database".
+  const dbShown = $derived(!!activeTab && !activeTab.attach && !isPanelHidden("db"));
   const displayedLayout = $derived(displayedDocks());
   const panelShown = (panel: PanelId): boolean =>
     isPanelShown(displayedLayout, panel, dockSessionId !== null, settings.hiddenPanels);
@@ -784,72 +794,76 @@
 
   /**
    * A database's console (with `sql` to start with) or its activity (ADR 0080):
-   * the tab of its place, connected — the server's, or a local one for this
-   * computer — and the document beside its terminal, connecting on its own.
+   * a document of the panel's own tab (ADR 0097), beside its terminal,
+   * connecting on its own.
    */
-  async function openDb(place: string | null, db: DbProfile, view: "console" | "activity", sql = "") {
-    const sid = await readyTabForPlace(place);
-    const tab = sid ? findTab(sid) : null;
-    if (!sid || !tab) return;
+  async function openDb(sessionId: string, db: DbProfile, view: "console" | "activity", sql = "") {
+    const tab = findTab(sessionId);
+    if (!tab) return;
+    const place = tab.kind === "ssh" ? tab.serverId : null;
     const title = profileTitle(db);
-    const id = addDbView(sid, tab.kind === "local" ? "local" : "sftp", { place, dbId: db.id, kind: db.kind, view }, view === "console" ? title : `${title} · ${t("db.panel.activity")}`, sql);
-    attachDb(id, { sessionId: sid, place, dbId: db.id, kind: db.kind, view });
+    const id = addDbView(sessionId, tab.kind === "local" ? "local" : "sftp", { place, dbId: db.id, kind: db.kind, view }, view === "console" ? title : `${title} · ${t(db.kind === "redis" ? "db.panel.overview" : "db.panel.activity")}`, sql);
+    attachDb(id, { sessionId, place, dbId: db.id, kind: db.kind, view });
     await connectDb(id);
   }
 
   /**
-   * The connected tab of a place whose session reads a database's schema (ADR
-   * 0081): the one that already has its browse connection, else the tab in
-   * focus, else the first. None is opened for it: the tree asks first.
+   * A table of a database as a document of the panel's own tab (ADR 0081,
+   * 0097), on a view; a table already open is shown — with the filter, when a
+   * key was followed.
    */
-  function dbSessionFor(place: string | null, dbId: string): string | null {
-    const ready = tabsState.list
-      .filter((x) => !x.attach && dockConnection(x.status) === "connected" && (place === null ? x.kind === "local" : x.kind === "ssh" && x.serverId === place))
-      .map((x) => x.sessionId);
-    return pickSession(ready, tabsState.activeId, (sid) => browseDoc(sid, dbId) !== null);
-  }
-
-  /**
-   * A table of a database as a document of its place's tab (ADR 0081), on a
-   * view; a table already open is shown — with the filter, when a key was followed.
-   */
-  async function openDbTable(place: string | null, db: DbProfile, ref: TableRef, tab: "data" | "structure", where = "") {
-    const sid = await readyTabForPlace(place);
-    const t0 = sid ? findTab(sid) : null;
-    if (!sid || !t0) return;
-    const id = addDbView(sid, t0.kind === "local" ? "local" : "sftp", { place, dbId: db.id, kind: db.kind, view: "table", table: ref }, `${ref.name} · ${profileTitle(db)}`);
+  async function openDbTable(sessionId: string, db: DbProfile, ref: TableRef, tab: "data" | "structure", where = "") {
+    const t0 = findTab(sessionId);
+    if (!t0) return;
+    const place = t0.kind === "ssh" ? t0.serverId : null;
+    const id = addDbView(sessionId, t0.kind === "local" ? "local" : "sftp", { place, dbId: db.id, kind: db.kind, view: "table", table: ref }, `${ref.name} · ${profileTitle(db)}`);
     if (dbDoc(id)) {
       if (tab !== "data") showTableTab(id, tab);
       else if (where) void readTable(id, { where, orderBy: "" });
       return;
     }
     const tableKind = catalogOf(place, db.id)?.catalog?.tables.find((x) => x.schema === ref.schema && x.name === ref.name)?.kind ?? "table";
-    attachDb(id, { sessionId: sid, place, dbId: db.id, kind: db.kind, view: "table", table: { ref, tableKind, tab, where } });
+    attachDb(id, { sessionId, place, dbId: db.id, kind: db.kind, view: "table", table: { ref, tableKind, tab, where } });
     if (tab === "structure") showTableTab(id, "structure");
     await connectDb(id);
   }
 
   /**
-   * A statement into a database's console (ADR 0081): the console of the
-   * place's tab already open gets it at its end; else one opens with it. It is
-   * not run: ⌘/Ctrl+Enter runs it.
+   * A Redis key as a document of the panel's own tab (ADR 0099), read on the
+   * tab's browse connection; a key already open is shown, not opened twice.
    */
-  async function dbSqlToConsole(place: string | null, db: DbProfile, sql: string) {
-    const sid = await readyTabForPlace(place);
-    if (!sid) return;
-    const known = getWorkspace(sid).editors.find((e) => e.db?.view === "console" && e.db.dbId === db.id && e.db.place === place);
-    if (!known) return openDb(place, db, "console", sql);
-    const text = known.content.trimEnd();
-    setConsoleText(sid, known.id, text ? `${text}\n\n${sql}` : sql);
-    showSessionView(sid, known.id);
+  async function openDbKey(sessionId: string, db: DbProfile, key: string, logical: number) {
+    const tab = findTab(sessionId);
+    if (!tab) return;
+    const place = tab.kind === "ssh" ? tab.serverId : null;
+    const id = addDbView(sessionId, tab.kind === "local" ? "local" : "sftp", { place, dbId: db.id, kind: db.kind, view: "key", key: { db: logical, name: key } }, `${key} · ${profileTitle(db)}`);
+    if (dbDoc(id)) return;
+    attachDb(id, { sessionId, place, dbId: db.id, kind: db.kind, view: "key", key: { name: key, db: logical } });
+    await connectDb(id);
   }
 
-  /** The user's own client for a database, typed into its place's terminal. */
-  async function dbClientInTerminal(place: string | null, db: DbProfile) {
-    const sid = await readyTabForPlace(place);
-    if (!sid) return;
-    if (!terminalShown(getWorkspace(sid).layout)) showSessionView(sid, TERMINAL_VIEW);
-    typeInTerminal(sid, consoleArgv(db));
+  /**
+   * A statement into a database's console (ADR 0081): the console of the tab
+   * already open gets it at its end; else one opens with it. It is not run:
+   * ⌘/Ctrl+Enter runs it.
+   */
+  async function dbSqlToConsole(sessionId: string, db: DbProfile, sql: string) {
+    const tab = findTab(sessionId);
+    if (!tab) return;
+    const place = tab.kind === "ssh" ? tab.serverId : null;
+    const known = getWorkspace(sessionId).editors.find((e) => e.db?.view === "console" && e.db.dbId === db.id && e.db.place === place);
+    if (!known) return openDb(sessionId, db, "console", sql);
+    const text = known.content.trimEnd();
+    setConsoleText(sessionId, known.id, text ? `${text}\n\n${sql}` : sql);
+    showSessionView(sessionId, known.id);
+  }
+
+  /** The user's own client for a database, typed into the tab's terminal. */
+  async function dbClientInTerminal(sessionId: string, db: DbProfile) {
+    const tab = findTab(sessionId);
+    if (!tab) return;
+    if (!terminalShown(getWorkspace(sessionId).layout)) showSessionView(sessionId, TERMINAL_VIEW);
+    typeInTerminal(sessionId, consoleArgv(db));
   }
 
   /** A tab for a place, once it is connected; null — none, or it did not connect (said). */
@@ -1709,8 +1723,10 @@
       title: t("palette.showAi"),
       icon: "aiMark", group: t("palette.groupActions"), keywords: "ai chat assistant llm панель ии ассистент чат",
       run: () => revealPanel("ai") } satisfies CommandItem]),
-    // Databases (ADR 0080): the panel, a new connection.
-    ...(isPanelHidden("db") ? [] : [
+    // Databases (ADR 0080): the panel, a new connection. A tab's panel since
+    // ADR 0097: without a tab in focus (or on a container tab) there is no
+    // place to add a database to, so neither command is offered.
+    ...(dbShown ? [
       { id: "act:databases", title: t("palette.databases"), icon: "database", group: t("palette.groupActions"),
         keywords: "database databases postgres postgresql mysql mariadb sql console query activity locks базы база данных консоль запрос активность блокировки",
         run: () => revealPanel("db") } satisfies CommandItem,
@@ -1718,9 +1734,9 @@
         keywords: "new database connection postgres mysql новое подключение база",
         run: () => {
           revealPanel("db");
-          askNewDb(null);
+          if (dockSessionId) askNewDb(dockSessionId, null);
         } } satisfies CommandItem,
-    ]),
+    ] : []),
     // Scenarios (ADR 0071): the panel, a new recipe, a new Ansible project.
     ...(isPanelHidden("scenarios") ? [] : [
       { id: "act:scenarios", title: t("palette.scenarios"), icon: "listCheck", group: t("palette.groupActions"),
@@ -3268,15 +3284,17 @@
      mounted, and a hidden one must go on working for its own session. -->
 {#snippet dockPanel(id: PanelId, visible: boolean, sid: string | null)}
   {#if id === "db"}
+    {@const tab = sid ? findTab(sid) : null}
     <DbPanel
+      sessionId={sid ?? ""}
+      ready={tab ? dockConnection(tab.status) === "connected" : false}
+      place={tab && tab.kind === "ssh" ? tab.serverId : null}
       {servers}
-      connected={connectedServers}
-      sessionFor={dbSessionFor}
-      onConnect={(place) => void readyTabForPlace(place)}
-      onOpen={(place, db, view) => void openDb(place, db, view)}
-      onTable={(place, db, ref, tab) => void openDbTable(place, db, ref, tab)}
-      onConsoleSql={(place, db, sql) => void dbSqlToConsole(place, db, sql)}
-      onTerminal={(place, db) => void dbClientInTerminal(place, db)}
+      onOpen={(sid2, db, view) => void openDb(sid2, db, view)}
+      onTable={(sid2, db, ref, view) => void openDbTable(sid2, db, ref, view)}
+      onKey={(sid2, db, key, logical) => void openDbKey(sid2, db, key, logical)}
+      onConsoleSql={(sid2, db, sql) => void dbSqlToConsole(sid2, db, sql)}
+      onTerminal={(sid2, db) => void dbClientInTerminal(sid2, db)}
     />
   {:else if id === "scenarios"}
     <ScenariosPanel
@@ -3371,7 +3389,7 @@
         onIgnoreGitignore={(path, pattern) => editors.appendGitignore(tab.sessionId, path, pattern)}
         onSftpNavigate={(path) => cdTerminalTo(tab.sessionId, path)}
         onOpenContainerShell={(argv, target) => openContainerShell(tab.sessionId, argv, target)}
-        onAddDatabase={isPanelHidden("db") ? undefined : (container, facts) => {
+        onAddDatabase={tab.attach || isPanelHidden("db") ? undefined : (container, facts) => {
           const addresses = facts?.addresses ?? [];
           const published: Record<number, number> = {};
           const bound: Record<number, string> = {};
@@ -3395,7 +3413,7 @@
           if (!profile) return;
           // Its form lives in the panel: shown first.
           revealPanel("db");
-          askNewDb(tab.kind === "ssh" ? tab.serverId : null, profile);
+          askNewDb(tab.sessionId, tab.kind === "ssh" ? tab.serverId : null, profile);
         }}
         onAskAi={aiOn
           ? (context, kind) => askAiAboutResource(tab.sessionId, context, kind)
@@ -3658,6 +3676,7 @@
       caption={dockCaption}
       sessionKind={activeTab?.kind ?? "ssh"}
       connection={dockConn}
+      unavailable={dockUnavailable}
       stripHeight={tabBarHeight}
       panel={dockPanel}
     />
@@ -4337,9 +4356,19 @@
                               doc={ed}
                               profile={dbProfile}
                               serverName={dbServer}
-                              onopen={(ref, where) => dbProfile && void openDbTable(ed.db?.place ?? null, dbProfile, ref, "data", where)}
-                              onconsole={(sql) => dbProfile && void dbSqlToConsole(ed.db?.place ?? null, dbProfile, `${sql};`)}
+                              onopen={(ref, where) => dbProfile && void openDbTable(tab.sessionId, dbProfile, ref, "data", where)}
+                              onconsole={(sql) => dbProfile && void dbSqlToConsole(tab.sessionId, dbProfile, `${sql};`)}
                             />
+                          {:else if ed.db.view === "key"}
+                            <DbKeyView
+                              doc={ed}
+                              profile={dbProfile}
+                              serverName={dbServer}
+                              onrename={(name) => ed.db?.key && renameDbKeyDoc(tab.sessionId, ed.id, `${name} · ${dbProfile ? profileTitle(dbProfile) : ""}`.trim(), { db: ed.db.key.db, name })}
+                            />
+                          {:else if ed.db.kind === "redis"}
+                            <!-- A Redis server's overview (ADR 0100): the same document kind, its own view. -->
+                            <DbRedisOverview docId={ed.id} visible={zone?.active === ed.id && tabsState.activeId === tab.sessionId} profile={dbProfile} serverName={dbServer} />
                           {:else}
                             <DbActivityView sessionId={tab.sessionId} docId={ed.id} visible={zone?.active === ed.id && tabsState.activeId === tab.sessionId} profile={dbProfile} serverName={dbServer} />
                           {/if}
@@ -4475,6 +4504,7 @@
           caption={dockCaption}
           sessionKind={activeTab?.kind ?? "ssh"}
           connection={dockConn}
+          unavailable={dockUnavailable}
           stripHeight={paneStrips ? tabBarHeight : 0}
           panel={dockPanel}
         />
@@ -4490,6 +4520,7 @@
     caption={dockCaption}
     sessionKind={activeTab?.kind ?? "ssh"}
     connection={dockConn}
+    unavailable={dockUnavailable}
     panel={dockPanel}
   />
 

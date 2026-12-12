@@ -138,6 +138,8 @@ export const DIAG_CODES = [
   "local-run-refused",
   "netcheck-ended",
   "db-connect-failed",
+  // A Redis connection ended before its answer (ADR 0098).
+  "db-stream-closed",
   "netcheck-stopped",
   "netcheck-failed",
   "recipe-started",

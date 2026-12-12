@@ -62,6 +62,7 @@
     caption = null,
     sessionKind = "ssh",
     connection = "offline",
+    unavailable = [],
     stripHeight = 0,
     panel,
   }: {
@@ -79,6 +80,10 @@
     /** State of that session (`dockConnection`): an offline session replaces its
      *  panels with one notice. */
     connection?: DockConnection;
+    /** Panels that cannot work for the session in focus (ADR 0097: the
+     *  Databases panel of a container tab — its place has no tab of its own).
+     *  They are not offered, exactly like the ones the user hid in settings. */
+    unavailable?: readonly PanelId[];
     /** Height in px of the bar this dock's tab strip stands next to (the terminal
      *  tab bar, for a side dock), so the two bottom borders form one line. That
      *  bar grows when the first tab opens; 0 = not measured, use the default. */
@@ -121,8 +126,9 @@
   const dock = $derived(docks[side]);
   const hasSession = $derived(sessionId !== null);
   // Panels the user hid in settings are not offered — like session panels with
-  // no session, they keep their place in the dock and simply are not drawn.
-  const hidden = $derived(settings.hiddenPanels);
+  // no session, they keep their place in the dock and simply are not drawn. The
+  // same for panels that cannot work for the session in focus (`unavailable`).
+  const hidden = $derived([...new Set([...settings.hiddenPanels, ...unavailable])]);
   const tabs = $derived(availablePanels(dock, hasSession, hidden));
   const active = $derived(shownPanel(dock, hasSession, hidden));
   const collapsed = $derived(dock.collapsed);

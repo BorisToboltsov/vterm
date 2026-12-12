@@ -506,16 +506,6 @@ export function valueQueries(kind: DbKind, t: TableRef, column: string, keyWhere
   };
 }
 
-// ── Where the browse connection lives ─────────────────────────────────────────
-
-/**
- * The tab whose session the tree reads a database through: one that already
- * has its browse connection, else the tab in focus, else the first ready one.
- */
-export function pickSession(ready: readonly string[], active: string | null, has: (sessionId: string) => boolean): string | null {
-  return ready.find(has) ?? (active !== null && ready.includes(active) ? active : null) ?? ready[0] ?? null;
-}
-
 // ── How numbers read ──────────────────────────────────────────────────────────
 
 /** A size in bytes: B, KiB, MiB, GiB — a small table's index is not "0 MiB". */
