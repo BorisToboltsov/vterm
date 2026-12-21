@@ -8,6 +8,14 @@
 // Matches inside existing escape sequences are skipped so we never corrupt the
 // stream, and rules are applied only to the normal screen buffer (the caller
 // checks that) so full-screen TUIs (vim/htop) are left untouched.
+//
+// The stream arrives in chunks whose boundaries fall anywhere — including inside
+// an escape sequence — so the skip is done by a streaming scanner
+// (`createHighlighter`) that keeps the parser state across chunks. systemd's
+// shell integration (OSC 3008, ended by `ESC \`) used to be cut by a highlight
+// inside it: xterm then closed the OSC early and printed the rest of the payload
+// as text — `exit=success` showed a green `success` before every prompt, and the
+// prompt's cursor arithmetic went off from the stray cells (ADR 0101).
 
 import type { HighlightRule, HighlightColor } from "../settings/settings.svelte";
 
@@ -76,7 +84,7 @@ export function compileRules(rules: HighlightRule[]): CompiledRule[] {
 }
 
 // CSI (e.g. "\x1b[31m") and OSC (e.g. "\x1b]0;title\x07") escape sequences.
-const ESC_SEQ = /\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ESC_SEQ = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 interface Span {
   start: number;
@@ -130,12 +138,24 @@ function highlightTokens(line: string, rules: CompiledRule[]): string {
   return out + line.slice(cursor);
 }
 
+/** Colour one finished line: the first whole-line rule that matches wins, else its tokens. */
+function highlightLine(line: string, rules: CompiledRule[]): string {
+  for (const r of rules) {
+    if (!r.wholeLine) continue;
+    r.re.lastIndex = 0;
+    if (r.re.test(line)) return `\x1b[${r.sgr}m${line}\x1b[${r.reset}m`;
+  }
+  return highlightTokens(line, rules);
+}
+
 /**
  * Apply highlight rules to `text`, line by line (so whole-line rules can colour
  * an entire line). For each line: the first matching whole-line rule colours the
  * whole line; otherwise matched tokens are wrapped in their rule's SGR. Matches
  * inside existing escape sequences are skipped. Returns `text` unchanged when
- * there are no rules.
+ * there are no rules. The text is taken as complete lines — a stream that comes
+ * in chunks goes through {@link createHighlighter}, which keeps the escape state
+ * across chunk boundaries.
  */
 export function applyHighlight(text: string, rules: CompiledRule[]): string {
   if (rules.length === 0 || !text) return text;
@@ -143,17 +163,133 @@ export function applyHighlight(text: string, rules: CompiledRule[]): string {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line) continue;
-    let wholeLined = false;
-    for (const r of rules) {
-      if (!r.wholeLine) continue;
-      r.re.lastIndex = 0;
-      if (r.re.test(line)) {
-        lines[i] = `\x1b[${r.sgr}m${line}\x1b[${r.reset}m`;
-        wholeLined = true;
-        break;
-      }
-    }
-    if (!wholeLined) lines[i] = highlightTokens(line, rules);
+    lines[i] = highlightLine(line, rules);
   }
   return lines.join("\n");
+}
+
+/** Where the scanner stands in the stream — mirrors xterm's parser states closely enough. */
+type Scan = "ground" | "esc" | "csi" | "str";
+
+/** A per-terminal highlighter over a chunked output stream. */
+export interface Highlighter {
+  /**
+   * Highlight one chunk; returns what may go to `term.write` now. Only a word
+   * cut at the chunk's end is held back (a few bytes at most) — a prompt without
+   * a newline is never delayed, and an escape sequence split by a packet is
+   * passed on as it comes (xterm keeps its own parser state across writes).
+   */
+  feed(text: string): string;
+  /** The stream ended (or highlighting was turned off): emit what was held back, unhighlighted. */
+  flush(): string;
+  /** The terminal was reset (reconnect, clear): drop what was held back. */
+  reset(): void;
+}
+
+/** How much of a cut word's tail may be held back; a longer run is plain text. */
+const WORD_TAIL_MAX = 64;
+
+const ESC = 0x1b;
+const BEL = 0x07;
+const ST = 0x9c;
+
+/**
+ * Highlight an output stream chunk by chunk, never touching an escape sequence.
+ * The parser state is kept across chunks, so an OSC split by a network packet is
+ * still one sequence to the rules, and a highlight never lands inside it: text
+ * inside a sequence goes to the output verbatim, rules see only the runs between
+ * sequences.
+ *
+ * Text is passed on at once — a terminal cannot wait for a line to finish — so
+ * a token rule may match only what is whole within one chunk, except that a
+ * word cut at the chunk's end is held back until its next byte arrives, so
+ * `SUCC|ESS` colours as one `SUCCESS`. Whole-line rules are applied by
+ * `applyHighlight` to a line that arrives whole within a chunk, as before.
+ */
+export function createHighlighter(rules: CompiledRule[]): Highlighter {
+  let state: Scan = "ground";
+  /** In `str`: the last byte was ESC — a `\` or `0x9c` next ends the string. */
+  let strEsc = false;
+  /** A word cut at the end of the last chunk, waiting for its next byte. */
+  let held = "";
+
+  /** The start of the longest suffix of `text` that may still grow into a match. */
+  const wordTail = (text: string): number => {
+    const cut = Math.max(0, text.length - WORD_TAIL_MAX);
+    for (let i = text.length - 1; i >= cut; i--) {
+      if (!isWordByte(text.charCodeAt(i))) return i + 1;
+    }
+    return cut;
+  };
+
+  function feed(text: string): string {
+    text = held + text;
+    held = "";
+    let out = "";
+    let run = ""; // text since the last escape sequence — the only thing rules see
+    const emitRun = (final: boolean): void => {
+      if (!run) return;
+      // The tail is everything from the last non-word byte: `keep` is its start, 0 = the whole run.
+      const keep = final ? run.length : wordTail(run);
+      out += rules.length ? applyHighlight(run.slice(0, keep), rules) : run.slice(0, keep);
+      held = run.slice(keep);
+      run = "";
+    };
+
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (state === "ground") {
+        if (code === ESC) {
+          emitRun(true);
+          state = "esc";
+        } else {
+          run += text[i];
+          if (code === 0x0a) emitRun(true);
+          continue;
+        }
+      } else if (state === "esc") {
+        if (code === 0x5b) state = "csi";
+        else if (code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f) {
+          state = "str";
+          strEsc = false;
+        } else state = "ground"; // two-byte escape (ESC c, ESC ( B …)
+      } else if (state === "csi") {
+        if (code >= 0x40 && code <= 0x7e) state = "ground"; // final byte
+        else if (code === ESC) state = "esc"; // a new escape aborts the CSI, as in xterm
+      } else {
+        if (code === BEL || code === ST || (strEsc && code === 0x5c)) state = "ground";
+        strEsc = code === ESC;
+      }
+      // Everything inside a sequence goes to the output verbatim.
+      out += text[i];
+    }
+    if (state === "ground") emitRun(false);
+    return out;
+  }
+
+  return {
+    feed,
+    flush(): string {
+      const rest = held;
+      held = "";
+      state = "ground";
+      strEsc = false;
+      return rest;
+    },
+    reset(): void {
+      held = "";
+      state = "ground";
+      strEsc = false;
+    },
+  };
+}
+
+function isWordByte(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f ||
+    code > 0x7f
+  );
 }

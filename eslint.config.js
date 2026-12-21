@@ -93,6 +93,7 @@ export default defineConfig(
   own("hotkey-letter", SOURCE, ["src/lib/app/appshortcuts.ts"]),
   own("submit-with-cr", SOURCE, ["src/lib/terminal/terminput.ts"]),
   own("terminal-write", SOURCE, ["src/lib/api/session.ts"]),
+  own("highlight-stream", SOURCE, ["src/lib/terminal/highlight.ts"]),
   own("overlay-z-index", MARKUP),
   own("type-scale", SOURCE),
   own("rem-sizes", SOURCE),

@@ -163,6 +163,18 @@ const CASES: Record<string, { bad: [string, string][]; good: [string, string][] 
     bad: [["src/lib/ui/zz_probe.ts", `declare const invoke: (c: string) => void;\nexport const f = () => invoke("write_to_terminal");`]],
     good: [["src/lib/ui/zz_probe.ts", `// "write_to_terminal" goes through api/session.ts\nexport const f = 1;`]],
   },
+  "highlight-stream": {
+    bad: [
+      ["src/lib/ui/zz_probe.ts", `import { applyHighlight } from "../terminal/highlight";\nexport const f = applyHighlight;`],
+      ["src/lib/terminal/ZzProbe.svelte", svelte(`import { applyHighlight, compileRules } from "./highlight";`, "")],
+    ],
+    good: [
+      ["src/lib/ui/zz_probe.ts", `import { createHighlighter } from "../terminal/highlight";\nexport const f = createHighlighter;`],
+      ["src/lib/terminal/ZzProbe.svelte", svelte(`import { compileRules, createHighlighter } from "./highlight";`, "")],
+      // A prose mention is not an import.
+      ["src/lib/ui/zz_probe.ts", `// applyHighlight is for whole lines only\nexport const f = 1;`],
+    ],
+  },
   "overlay-z-index": {
     bad: [["src/lib/ui/ZzProbe.svelte", svelte("", `<div class="fixed inset-0 bg-black/50"></div>`)]],
     good: [["src/lib/ui/ZzProbe.svelte", svelte("", `<div class="fixed inset-0 z-40 bg-black/50"></div>`)]],
