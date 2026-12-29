@@ -791,7 +791,10 @@ PostgreSQL и MySQL/MariaDB — [ADR 0080](adr/0080-databases.md), обзор и
   **только через `createHighlighter().feed()`** — сканер держит состояние парсера между
   чанками и не предлагает правилам байты последовательностей; `applyHighlight` — лишь для
   целой строки внутри модуля: подсветка внутрь OSC/CSI печатает её обрывки текстом
-  (`success` перед промптом, ADR 0101). Гейт `vterm/highlight-stream`, `oscpipe.test`.
+  (`success` перед промптом, ADR 0101). Хвост слова на границе чанка удерживается только
+  у чанка ≥ 1024 байт и не дольше 100 мс, затем уходит в `onRelease` без подсветки —
+  эхо клавиши (короткий чанк) не задерживается (ADR 0102). Гейт `vterm/highlight-stream`,
+  `oscpipe.test`, `termhighlight.guard`, `highlight.test`.
 - **Ссылка из вывода открывается одним путём — `clickLink`**
   ([stores/linkopen](../src/lib/stores/linkopen.svelte.ts)), только после гейта клика и через `openUrl`;
   что делает клик, решает `linkClick` ([termlink.ts](../src/lib/terminal/termlink.ts)) по
