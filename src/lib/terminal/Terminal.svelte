@@ -921,13 +921,19 @@
     highlightEnabled ? compileRules(settings.highlightRules) : [],
   );
   // The highlighter keeps the escape-sequence state across chunks, so an OSC cut
-  // by a packet is never coloured inside (ADR 0101). It is rebuilt when the rules
-  // change; a word held back from the last chunk goes out first, unhighlighted.
+  // by a packet is never coloured inside (ADR 0101), and holds a cut word's tail
+  // only for a chunk the transport could have cut, never longer than HOLD_MS —
+  // a tail the timer releases goes straight to `term.write`, unhighlighted, so
+  // no byte waits on the user (ADR 0102). It is rebuilt when the rules change; a
+  // word held from the last chunk goes out first, unhighlighted, exactly once
+  // (the flush also cancels the pending release). The teardown of a rebuild is
+  // why the timer is not stopped here: it runs before this body, and stopping it
+  // there would drop a word the flush below is about to let out.
   let highlighter: Highlighter | null = null;
   $effect(() => {
     const rules = compiledRules;
     const held = highlighter?.flush() ?? "";
-    highlighter = rules.length ? createHighlighter(rules) : null;
+    highlighter = rules.length ? createHighlighter(rules, (text) => term.write(text)) : null;
     if (held) term.write(held);
   });
   // URLs found in the text are clickable under their own setting (v1.20), not
@@ -1583,7 +1589,8 @@
         const onNormalBuffer = term.buffer.active.type === "normal";
         const hl = highlightEnabled && onNormalBuffer ? highlighter : null;
         // Leaving the highlighted path (TUI took the screen, highlighting went
-        // off) lets go of the word held from the previous chunk.
+        // off) lets go of the word held from the last big chunk, once; a held
+        // tail otherwise goes out by itself after HOLD_MS (ADR 0102).
         const held = hl ? "" : (highlighter?.flush() ?? "");
         term.write(held + (hl ? hl.feed(text) : text));
         // Mirror raw output into the structured view while it's open.
@@ -1876,6 +1883,9 @@
     container?.removeEventListener("wheel", onZoomWheel, { capture: true });
     container?.removeEventListener("keydown", onCompletionShortcut, { capture: true });
     unlisten.forEach((u) => u());
+    // The highlighter's release timer stops with the terminal: its callback
+    // writes to a `term` that is about to be disposed (ADR 0102).
+    highlighter?.reset();
     completionHandle?.cancel();
     stopThinkingIndicator();
     if (completionTimer) clearTimeout(completionTimer);

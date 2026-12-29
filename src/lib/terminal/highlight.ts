@@ -16,6 +16,11 @@
 // inside it: xterm then closed the OSC early and printed the rest of the payload
 // as text — `exit=success` showed a green `success` before every prompt, and the
 // prompt's cursor arithmetic went off from the stray cells (ADR 0101).
+//
+// The word hold at a chunk's end is bounded (ADR 0102): only a chunk that could
+// have been cut by the transport (≥ HOLD_CHUNK_MIN bytes) has its tail held, and
+// never for longer than HOLD_MS — a keystroke's echo is a short chunk and is
+// never delayed, and a held tail goes out by itself even if the user goes idle.
 
 import type { HighlightRule, HighlightColor } from "../settings/settings.svelte";
 
@@ -171,18 +176,41 @@ export function applyHighlight(text: string, rules: CompiledRule[]): string {
 /** Where the scanner stands in the stream — mirrors xterm's parser states closely enough. */
 type Scan = "ground" | "esc" | "csi" | "str";
 
+/**
+ * A chunk at least this big may have been cut short by the transport — the PTY
+ * reader's buffer is 8192 bytes, and stdio/the tty driver hand out blocks from
+ * 1024 bytes — so only such a chunk can be hiding the continuation of its last
+ * word. Anything smaller is a producer's whole record (a keystroke's echo is
+ * 1–4 bytes, a prompt, `echo -n`) and goes out as is; holding it back made
+ * typed text invisible until the next keypress (ADR 0102).
+ */
+export const HOLD_CHUNK_MIN = 1024;
+
+/**
+ * How long a held word tail waits for its continuation before `onRelease` gets
+ * it unhighlighted. The packets of one burst arrive within an RTT — 100 ms
+ * covers the usual SSH hop — so a word cut by the transport still colours as
+ * one, while a tail that was in fact the end of the output (a ≥1 KB paste
+ * without a newline) never waits on the user.
+ */
+export const HOLD_MS = 100;
+
 /** A per-terminal highlighter over a chunked output stream. */
 export interface Highlighter {
   /**
-   * Highlight one chunk; returns what may go to `term.write` now. Only a word
-   * cut at the chunk's end is held back (a few bytes at most) — a prompt without
-   * a newline is never delayed, and an escape sequence split by a packet is
-   * passed on as it comes (xterm keeps its own parser state across writes).
+   * Highlight one chunk; returns what may go to `term.write` now. A word tail
+   * is held back only when the chunk (with the previously held bytes glued on)
+   * is at least {@link HOLD_CHUNK_MIN} bytes — a size a transport cut could
+   * produce — and never for longer than {@link HOLD_MS}: the timer then hands
+   * the tail to `onRelease`, unhighlighted. A short chunk is a whole record of
+   * the producer, so the echo of a keystroke is on screen in this very call.
+   * An escape sequence split by a packet is passed on as it comes (xterm keeps
+   * its own parser state across writes).
    */
   feed(text: string): string;
   /** The stream ended (or highlighting was turned off): emit what was held back, unhighlighted. */
   flush(): string;
-  /** The terminal was reset (reconnect, clear): drop what was held back. */
+  /** The terminal was reset (reconnect, clear): drop what was held back and cancel its release. */
   reset(): void;
 }
 
@@ -202,16 +230,28 @@ const ST = 0x9c;
  *
  * Text is passed on at once — a terminal cannot wait for a line to finish — so
  * a token rule may match only what is whole within one chunk, except that a
- * word cut at the chunk's end is held back until its next byte arrives, so
- * `SUCC|ESS` colours as one `SUCCESS`. Whole-line rules are applied by
- * `applyHighlight` to a line that arrives whole within a chunk, as before.
+ * word cut at the end of a chunk big enough to be a transport cut
+ * ({@link HOLD_CHUNK_MIN}) is held back until its next byte arrives, so
+ * `SUCC|ESS` colours as one `SUCCESS`. The hold is bounded: `onRelease` receives
+ * the tail unhighlighted after {@link HOLD_MS} if no continuation came — no
+ * byte ever waits on the user. Whole-line rules are applied by `applyHighlight`
+ * to a line that arrives whole within a chunk, as before.
  */
-export function createHighlighter(rules: CompiledRule[]): Highlighter {
+export function createHighlighter(rules: CompiledRule[], onRelease: (text: string) => void): Highlighter {
   let state: Scan = "ground";
   /** In `str`: the last byte was ESC — a `\` or `0x9c` next ends the string. */
   let strEsc = false;
-  /** A word cut at the end of the last chunk, waiting for its next byte. */
+  /** A word cut at the end of the last big chunk, waiting for its next byte. */
   let held = "";
+  /** The release timer of `held`, armed only while something is held. */
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearTimer = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
 
   /** The start of the longest suffix of `text` that may still grow into a match. */
   const wordTail = (text: string): number => {
@@ -223,6 +263,7 @@ export function createHighlighter(rules: CompiledRule[]): Highlighter {
   };
 
   function feed(text: string): string {
+    clearTimer(); // the continuation has arrived — the release is off
     text = held + text;
     held = "";
     let out = "";
@@ -263,13 +304,28 @@ export function createHighlighter(rules: CompiledRule[]): Highlighter {
       // Everything inside a sequence goes to the output verbatim.
       out += text[i];
     }
-    if (state === "ground") emitRun(false);
+    // A chunk this big could be a transport cut, so its last word may continue
+    // in the next packet (with `held` glued on — D3) — its tail is held. A
+    // smaller one is a whole record: its last word is finished as far as the
+    // viewer can tell, and goes out now.
+    if (state === "ground") emitRun(text.length < HOLD_CHUNK_MIN);
+    if (held) {
+      // The safety valve: if no continuation comes, the tail must not wait on
+      // the user. Re-armed by every chunk that still ends in a held word.
+      timer = setTimeout(() => {
+        timer = undefined;
+        const rest = held;
+        held = "";
+        if (rest) onRelease(rest);
+      }, HOLD_MS);
+    }
     return out;
   }
 
   return {
     feed,
     flush(): string {
+      clearTimer();
       const rest = held;
       held = "";
       state = "ground";
@@ -277,6 +333,7 @@ export function createHighlighter(rules: CompiledRule[]): Highlighter {
       return rest;
     },
     reset(): void {
+      clearTimer();
       held = "";
       state = "ground";
       strEsc = false;

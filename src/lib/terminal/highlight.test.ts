@@ -1,5 +1,12 @@
-import { describe, it, expect } from "vitest";
-import { colorToSgr, compileRules, applyHighlight, createHighlighter } from "./highlight";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import {
+  colorToSgr,
+  compileRules,
+  applyHighlight,
+  createHighlighter,
+  HOLD_CHUNK_MIN,
+  HOLD_MS,
+} from "./highlight";
 import type { HighlightRule } from "../settings/settings.svelte";
 
 const ESC = "\u001b";
@@ -20,6 +27,13 @@ const rule = (over: Partial<HighlightRule>): HighlightRule => ({
   background: false,
   ...over,
 });
+/** A release path the test ignores; synchronous tests never reach the timer. */
+const noop = (): void => {};
+/** A chunk of exactly the hold threshold, ending with the cut word `SUCC`. */
+const holdChunk = (): { head: string; chunk: string } => {
+  const head = "x".repeat(HOLD_CHUNK_MIN - " SUCC".length) + " ";
+  return { head, chunk: head + "SUCC" };
+};
 
 describe("colorToSgr", () => {
   it("maps named colours to ANSI foreground codes", () => {
@@ -144,74 +158,195 @@ describe("applyHighlight", () => {
 describe("createHighlighter", () => {
   it("keeps the escape state across chunks: an OSC split in two passes through untouched", () => {
     const rules = compileRules([rule({ pattern: "SUCCESS" })]);
-    const hl = createHighlighter(rules);
+    const hl = createHighlighter(rules, noop);
     const at = OSC3008.indexOf("exit=") + 3;
     const out = hl.feed(OSC3008.slice(0, at)) + hl.feed(OSC3008.slice(at) + "SUCCESS\n");
     expect(out).toBe(OSC3008 + `${ESC}[31mSUCCESS${ESC}[39m\n`);
   });
 
   it("colours a word cut by a chunk boundary as one word", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]));
-    expect(hl.feed("SUCC")).toBe("");
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), noop);
+    // Only a chunk big enough to be a transport cut holds its tail (ADR 0102),
+    // so the cut here is padded up to the threshold.
+    const { head, chunk } = holdChunk();
+    expect(hl.feed(chunk)).toBe(head);
     expect(hl.feed("ESS done\n")).toBe(`${ESC}[31mSUCCESS${ESC}[39m done\n`);
   });
 
+  // ADR 0102: a chunk under the hold threshold is a producer's whole record —
+  // the echo of one keystroke — and goes to the screen in the same `feed()` call,
+  // whatever it ends with. Holding it back made typed text invisible until the
+  // next byte (the next keypress): `feed("l")` returned "".
+  it("a short chunk goes out whole in the same call: one typed Latin letter", () => {
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), noop);
+    expect(hl.feed("l")).toBe("l");
+  });
+
+  it("a short chunk goes out whole in the same call: a typed Cyrillic letter", () => {
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), noop);
+    expect(hl.feed("п")).toBe("п");
+  });
+
+  it("a command being typed shows every character as it is typed", () => {
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), noop);
+    let out = "";
+    const typed: [string, string][] = [
+      ["l", "l"],
+      ["s", "ls"],
+      [" ", "ls "],
+      ["-", "ls -"],
+      ["l", "ls -l"],
+      ["a", "ls -la"],
+    ];
+    for (const [chunk, acc] of typed) {
+      out += hl.feed(chunk);
+      expect(out).toBe(acc);
+    }
+  });
+
+  it("a rule word cut by a short chunk shows at once, uncoloured", () => {
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), noop);
+    expect(hl.feed("SUCC")).toBe("SUCC");
+    expect(hl.feed("ESS\n")).toBe("ESS\n");
+  });
+
   it("does not delay a prompt that ends in a non-word byte", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]));
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), noop);
     expect(hl.feed("boris@openhands:~$ ")).toBe("boris@openhands:~$ ");
   });
 
   it("keeps whole-line rules working within a chunk", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "ERROR", wholeLine: true })]));
+    const hl = createHighlighter(compileRules([rule({ pattern: "ERROR", wholeLine: true })]), noop);
     const out = hl.feed("before\nan ERROR here\nafter\n");
     expect(out).toBe("before\n" + `${ESC}[31man ERROR here${ESC}[39m` + "\nafter\n");
   });
 
   it("an escape split at a chunk end is continued, not highlighted, in the next chunk", () => {
     // Rule hits `31` — the parameter bytes of `ESC[31m`; they must never be offered to it.
-    const hl = createHighlighter(compileRules([rule({ pattern: "31" })]));
+    const hl = createHighlighter(compileRules([rule({ pattern: "31" })]), noop);
     const out = hl.feed(`${ESC}[3`) + hl.feed(`1mok `);
     expect(out).toBe(`${ESC}[31mok `);
   });
 
   it("text after a continued escape is highlighted normally", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "ok" })]));
+    const hl = createHighlighter(compileRules([rule({ pattern: "ok" })]), noop);
     expect(hl.feed(`${ESC}[3`) + hl.feed(`1mok `)).toBe(`${ESC}[31m${ESC}[31mok${ESC}[39m `);
   });
 
   it("passes a two-byte escape (ESC 7, save cursor) through and colours the text after it", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "ok" })]));
+    const hl = createHighlighter(compileRules([rule({ pattern: "ok" })]), noop);
     expect(hl.feed(`${ESC}7ok `)).toBe(`${ESC}7${ESC}[31mok${ESC}[39m `);
   });
 
   it("an ESC inside a CSI starts a new sequence, as in xterm", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "31" })]));
+    const hl = createHighlighter(compileRules([rule({ pattern: "31" })]), noop);
     expect(hl.feed(`${ESC}[3${ESC}[0m ok `)).toBe(`${ESC}[3${ESC}[0m ok `);
   });
 
   it("a CSI or OSC in the middle of text splits the runs so nothing matches across it", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "ER.R" })]));
+    const hl = createHighlighter(compileRules([rule({ pattern: "ER.R" })]), noop);
     const out = hl.feed(`ER${ESC}[0mOR\n`);
     expect(out).toBe(`ER${ESC}[0mOR\n`);
   });
 
   it("flush() emits a cut word unhighlighted, once", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]));
-    expect(hl.feed("SUCC")).toBe("");
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), noop);
+    const { head, chunk } = holdChunk();
+    expect(hl.feed(chunk)).toBe(head);
     expect(hl.flush()).toBe("SUCC");
     expect(hl.flush()).toBe("");
   });
 
+  it("a short chunk after a big one releases the held tail at once, with itself", () => {
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), noop);
+    const { head, chunk } = holdChunk();
+    expect(hl.feed(chunk)).toBe(head); // `SUCC` held: the chunk could be a cut
+    // The continuation is short — the cut is over, whatever it completes is
+    // final, so the glued word goes out in this very call, coloured as one.
+    expect(hl.feed("ESS\n")).toBe(`${ESC}[31mSUCCESS${ESC}[39m\n`);
+  });
+
   it("reset() forgets the parser state: a stray OSC half does not swallow the next text", () => {
-    const hl = createHighlighter(compileRules([rule({ pattern: "ok" })]));
+    const hl = createHighlighter(compileRules([rule({ pattern: "ok" })]), noop);
     hl.feed(`${ESC}]3008;start=ok`);
     hl.reset();
     expect(hl.feed("ok\n")).toBe(`${ESC}[31mok${ESC}[39m\n`);
   });
 
   it("passes everything through unchanged with no rules", () => {
-    const hl = createHighlighter([]);
+    const hl = createHighlighter([], noop);
     expect(hl.feed(`${OSC3008}text SUCC`) + hl.flush()).toBe(`${OSC3008}text SUCC`);
+  });
+});
+
+describe("hold bounds (ADR 0102)", () => {
+  it("the threshold and the time are deliberate values", () => {
+    // 1024 bytes: the smallest block stdio/the tty driver hands out — anything
+    // smaller is a producer's whole record (a keystroke's echo is 1–4 bytes).
+    // 100 ms: the RTT of one SSH burst.
+    expect(HOLD_CHUNK_MIN).toBe(1024);
+    expect(HOLD_MS).toBe(100);
+  });
+});
+
+describe("held tail release (ADR 0102)", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("a held tail is released unhighlighted no later than HOLD_MS", () => {
+    vi.useFakeTimers();
+    const released: string[] = [];
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), (t) => released.push(t));
+    const { head, chunk } = holdChunk();
+    expect(hl.feed(chunk)).toBe(head);
+    vi.advanceTimersByTime(HOLD_MS);
+    expect(released).toEqual(["SUCC"]); // plain text — never a false colour
+  });
+
+  it("a continuation before the release colours the word whole; nothing is released", () => {
+    vi.useFakeTimers();
+    const released: string[] = [];
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), (t) => released.push(t));
+    hl.feed(holdChunk().chunk);
+    vi.advanceTimersByTime(HOLD_MS - 1);
+    expect(hl.feed("ESS done\n")).toBe(`${ESC}[31mSUCCESS${ESC}[39m done\n`);
+    vi.advanceTimersByTime(5 * HOLD_MS);
+    expect(released).toEqual([]);
+  });
+
+  it("flush() cancels the release: the tail went out with it, once", () => {
+    vi.useFakeTimers();
+    const released: string[] = [];
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), (t) => released.push(t));
+    hl.feed(holdChunk().chunk);
+    expect(hl.flush()).toBe("SUCC");
+    vi.advanceTimersByTime(5 * HOLD_MS);
+    expect(released).toEqual([]);
+  });
+
+  it("reset() cancels the release: the tail is dropped", () => {
+    vi.useFakeTimers();
+    const released: string[] = [];
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), (t) => released.push(t));
+    hl.feed(holdChunk().chunk);
+    hl.reset();
+    vi.advanceTimersByTime(5 * HOLD_MS);
+    expect(released).toEqual([]);
+  });
+
+  it("a stream of big chunks re-arms the timer: one release, at the end", () => {
+    vi.useFakeTimers();
+    const released: string[] = [];
+    const hl = createHighlighter(compileRules([rule({ pattern: "SUCCESS" })]), (t) => released.push(t));
+    hl.feed("x".repeat(HOLD_CHUNK_MIN) + "SUCC");
+    vi.advanceTimersByTime(HOLD_MS - 1);
+    hl.feed("y".repeat(HOLD_CHUNK_MIN) + "SUCC");
+    vi.advanceTimersByTime(HOLD_MS - 1);
+    hl.feed("z".repeat(HOLD_CHUNK_MIN) + "SUCC");
+    vi.advanceTimersByTime(HOLD_MS - 1);
+    expect(released).toEqual([]);
+    vi.advanceTimersByTime(HOLD_MS);
+    expect(released).toHaveLength(1);
+    expect(released[0].endsWith("SUCC")).toBe(true);
   });
 });
 
