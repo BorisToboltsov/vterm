@@ -30,7 +30,7 @@
     isTermCopyChord,
     isTermPasteChord,
   } from "../app/appshortcuts";
-  import { applyHighlight, compileRules } from "./highlight";
+  import { compileRules, createHighlighter, type Highlighter } from "./highlight";
   import { toLogEntry, type JsonLogEntry } from "./jsonlog";
   import JsonLogView from "./JsonLogView.svelte";
   import CommandHistory from "./CommandHistory.svelte";
@@ -920,6 +920,16 @@
   const compiledRules = $derived(
     highlightEnabled ? compileRules(settings.highlightRules) : [],
   );
+  // The highlighter keeps the escape-sequence state across chunks, so an OSC cut
+  // by a packet is never coloured inside (ADR 0101). It is rebuilt when the rules
+  // change; a word held back from the last chunk goes out first, unhighlighted.
+  let highlighter: Highlighter | null = null;
+  $effect(() => {
+    const rules = compiledRules;
+    const held = highlighter?.flush() ?? "";
+    highlighter = rules.length ? createHighlighter(rules) : null;
+    if (held) term.write(held);
+  });
   // URLs found in the text are clickable under their own setting (v1.20), not
   // the highlight toggle; every click goes to `clickLink`, which asks or opens.
   const linksEnabled = $derived(settings.terminalLinks !== "off");
@@ -1571,9 +1581,11 @@
         const text = decoder.decode(new Uint8Array(e.payload), { stream: true });
         // Only colour the normal buffer — never a full-screen app (vim/htop).
         const onNormalBuffer = term.buffer.active.type === "normal";
-        term.write(
-          highlightEnabled && onNormalBuffer ? applyHighlight(text, compiledRules) : text,
-        );
+        const hl = highlightEnabled && onNormalBuffer ? highlighter : null;
+        // Leaving the highlighted path (TUI took the screen, highlighting went
+        // off) lets go of the word held from the previous chunk.
+        const held = hl ? "" : (highlighter?.flush() ?? "");
+        term.write(held + (hl ? hl.feed(text) : text));
         // Mirror raw output into the structured view while it's open.
         if (structured) feedJson(text);
         onoutput?.();

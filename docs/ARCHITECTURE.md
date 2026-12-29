@@ -271,6 +271,8 @@ vterm/
 ├── docs/                       # GUIDE · INSTALL · TROUBLESHOOTING · INVARIANTS ·
 │                               # ARCHITECTURE · DESIGN · ROADMAP · REFACTORING · TESTS · CI · adr/ ·
 │                               # diagrams/ (схемы CI, собирает `pnpm ci:diagrams`)
+├── openspec/                   # OpenSpec: specs/ — поведение системы (требования и сценарии),
+│                               # changes/ — планируемые изменения (proposal · specs · design · tasks) · config.yaml
 ├── scripts/                    # open-on-mac · place-opener · clean-launchservices · make-icons · ci-diagrams ·
 │                               # release-train (выпуск по расписанию) · linux-box (команда в Linux-контейнере)
 ├── vite.config.js              # SvelteKit: адаптер, препроцессор, опрос версии (ADR 0046)

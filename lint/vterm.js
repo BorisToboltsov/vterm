@@ -390,6 +390,16 @@ const rules = {
     },
   ),
 
+  "highlight-stream": rule(
+    "Terminal output is highlighted through createHighlighter, never applyHighlight per chunk",
+    "applyHighlight sees one chunk at a time and cannot know an escape sequence spans chunks — a highlight inside it corrupts the stream (OSC 3008 showed `success` before every prompt, ADR 0101). Only highlight.ts itself imports it; the terminal feeds chunks to createHighlighter().",
+    (_, report) => ({
+      ImportSpecifier(node) {
+        if (node.imported.name === "applyHighlight") report(node);
+      },
+    }),
+  ),
+
   "no-network": rule(
     "The front end makes no network calls",
     "The WebView makes no network calls (principle 6): traffic goes from Rust, links open through the opener.",

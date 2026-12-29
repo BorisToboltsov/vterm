@@ -787,7 +787,11 @@ PostgreSQL и MySQL/MariaDB — [ADR 0080](adr/0080-databases.md), обзор и
   `chordLetter`: на русской раскладке `Ctrl+R` даёт «к» (`vterm/hotkey-letter`).
 - **Подсветка — ANSI-SGR в потоке до `term.write`**, базовыми цветами `31…37` (берут цвета
   темы); не внутри escape-последовательностей, только в нормальном буфере; порядок правил —
-  приоритет ([highlight.ts](../src/lib/terminal/highlight.ts)).
+  приоритет ([highlight.ts](../src/lib/terminal/highlight.ts)). Чанк вывода подсвечивается
+  **только через `createHighlighter().feed()`** — сканер держит состояние парсера между
+  чанками и не предлагает правилам байты последовательностей; `applyHighlight` — лишь для
+  целой строки внутри модуля: подсветка внутрь OSC/CSI печатает её обрывки текстом
+  (`success` перед промптом, ADR 0101). Гейт `vterm/highlight-stream`, `oscpipe.test`.
 - **Ссылка из вывода открывается одним путём — `clickLink`**
   ([stores/linkopen](../src/lib/stores/linkopen.svelte.ts)), только после гейта клика и через `openUrl`;
   что делает клик, решает `linkClick` ([termlink.ts](../src/lib/terminal/termlink.ts)) по
