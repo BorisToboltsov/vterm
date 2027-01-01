@@ -140,8 +140,8 @@ importers:
         specifier: ^5.3.0
         version: 5.3.0
       '@fontsource/source-code-pro':
-        specifier: ^5.3.1
-        version: 5.3.1
+        specifier: ^6.0.0
+        version: 6.0.0
       '@sveltejs/adapter-static':
         specifier: ^4.0.1
         version: 4.0.1(@sveltejs/kit@3.4.1(@sveltejs/vite-plugin-svelte@7.3.2(svelte@5.57.3(@typescript-eslint/types@8.74.0))(vite@8.4.0(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1)))(svelte@5.57.3(@typescript-eslint/types@8.74.0))(typescript@6.0.3)(vite@8.4.0(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1)))
@@ -390,8 +390,8 @@ packages:
   '@fontsource/share-tech-mono@5.3.0':
     resolution: {integrity: sha512-hVEzVCzEid/fBfhggMyvkfDzn9ODrMihxC0EiOeQK3BuQNvdjmith2ERnoDNUkbW8zhufbKNuCgaSoT8LUNpuQ==}
 
-  '@fontsource/source-code-pro@5.3.1':
-    resolution: {integrity: sha512-qsJEkwJWXYP/9clmtt3BsIlZ+Lr4cuRgNAgu0vyZdCgESMRMhRkAmEFFHHNM81VdeURqg5D5+Rr3bALDFav78A==}
+  '@fontsource/source-code-pro@6.0.0':
+    resolution: {integrity: sha512-QTEq7s1cQwias5V37D2IwZGSt0RjEfxbzQAL7hmboYul3DTUSNiCnQFA0OnyIQ+C90QqwjTJOzvT2uKI8hTNMA==}
 
   '@humanfs/core@0.19.2':
     resolution: {integrity: sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA==}
@@ -2181,7 +2181,7 @@ snapshots:
 
   '@fontsource/share-tech-mono@5.3.0': {}
 
-  '@fontsource/source-code-pro@5.3.1': {}
+  '@fontsource/source-code-pro@6.0.0': {}
 
   '@humanfs/core@0.19.2':
     dependencies:
