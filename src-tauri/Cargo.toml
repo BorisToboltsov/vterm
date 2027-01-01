@@ -137,7 +137,7 @@ mysql_async = { version = "0.37.1", default-features = false, features = ["minim
 # that cannot block on a stale network mount (see drives.rs for the alternatives
 # considered). Already in the tree transitively, so this unifies to one copy.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
