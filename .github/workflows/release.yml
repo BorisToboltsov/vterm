@@ -130,7 +130,7 @@ jobs:
       # упаковывает нативные дистрибутивы и прикрепляет их к релизу тега. Описание
       # релиза пишет джоба `integrity` — один раз, когда все сборки легли.
       - name: Сборка и публикация релиза
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -338,7 +338,7 @@ jobs:
       # пропускается, наружу ничего не уходит. См. SECURITY.md.
       - name: VirusTotal (детектор ложных срабатываний)
         if: env.VT_API_KEY != ''
-        uses: crazy-max/ghaction-virustotal@936d8c5c00afe97d3d9a1af26d017cfdf26800a2 # v5.0.0
+        uses: crazy-max/ghaction-virustotal@f1336121fcf007c1be06694d681d6ed959ed2ac4 # v5.1.0
         with:
           vt_api_key: ${{ secrets.VT_API_KEY }}
           files: |
